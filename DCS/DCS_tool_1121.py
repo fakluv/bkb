@@ -62,6 +62,11 @@ DISNEY_AP_SHEET_TEST = ["试车线", "SHD", "Test"]
 DISNEY_WAC_SHEET_MAIN = ["正线", "Mainline", "MAIN"]
 DISNEY_WAC_SHEET_TEST = ["试车线", "SHD", "Test"]
 
+# Disney 单文件模式：配置 + 端口映射同表（[SwitchAndPort] 平表）
+# 正线 / 试车线各一份文件，线路由所选文件决定
+PORT_COUNT_MODE_PORTNUM = "portnum"   # 端口数取 PortNum 列
+PORT_COUNT_MODE_MAXID = "maxid"       # 端口数取 PortID 最大值
+
 # Disney 中设备状态的 2bit 编码
 DISNEY_AP_STATUS = {0: 0b00, 1: 0b01, 2: 0b11}      # 正常 / 故障 / 关闭
 DISNEY_AP_STATUS_TEXT = {0b00: "正常", 0b01: "故障", 0b11: "关闭", 0b10: "未定义"}
@@ -398,8 +403,18 @@ def load_switches_from_neconfig_v2(file_path):
 
 # ============================================================
 # Disney（C9000 NMS 接口）数据加载
+#
+# 【V3.2 单文件模式（当前使用）】
+#   配置与端口映射同表：正线、试车线各一份「交换机 + 端口」平表
+#     [SwitchAndPort] / SwitchID / SwitchName / Station / NetworkName /
+#     PortNum / PortID / PortDev / PortIP ...
+#   线路由所选文件决定（正线文件 -> 正线，试车线文件 -> 试车线）
+#   入口：find_switch_port_sheet / load_switch_port_table / derive_points_from_mapping
+#
+# 【旧模式（保留兼容，界面上已不再使用）】
 #   交换机：NEConfigData（配置文件，列 STATION / NMSNO / PortNbr）
-#       STATION 以 SHD 开头 -> 试车线，其余 -> 正线
+#      STATION 以 SHD 开头 -> 试车线，其余 -> 正线
+#   端口映射：单独的映射文件
 #   AP / WAC：AP点表 / WAC点表（工作表“正线”“试车线”）
 # ============================================================
 def _norm_cell(v):
@@ -504,6 +519,220 @@ def load_switches_disney(file_path, sheet_name=None):
     if not switches:
         raise ValueError("配置表中未解析到任何交换机（请检查 NO / HOSTNAME / PortNbr 列）")
     return switches
+
+
+def find_switch_port_sheet(file_path):
+    """在所有工作表中查找含 SwitchID 表头的工作表（Disney 单文件数据表）。"""
+    names = get_sheet_names_any(file_path)
+    for s in names:
+        try:
+            rows = read_rows_any(file_path, s)
+        except Exception:
+            continue
+        for row in rows[:300]:
+            ups = [_norm_cell(c).upper().replace(" ", "") for c in row]
+            if "SWITCHID" in ups or "SWITCH_ID" in ups:
+                return s
+    return None
+
+
+def load_switch_port_table(file_path, sheet_name=None, line=LINE_MAIN,
+                           port_count_mode=PORT_COUNT_MODE_PORTNUM):
+    """解析「交换机 + 端口映射」合一的 DCS 数据表（[SwitchAndPort] 平表）。
+
+    表头示例：SwitchID / NetworkName / Station / StationType / AccessHostID /
+              SwitchName / switchType / SwitchIP / PortNum / PortName /
+              PortID / PortType / PortDev / PortIP
+
+    返回 (switches, port_mapping, stats)
+      switches     : [{'no','key','line','hostname','station','network','ip',
+                       'port_mask','total_ports','ports':[...]}]
+      port_mapping : {交换机key: {端口号: 设备名}}
+      stats        : {'sheet':..., 'dup_ports':...}
+    """
+    if sheet_name is None:
+        sheet_name = find_switch_port_sheet(file_path)
+        if sheet_name is None:
+            raise ValueError("未找到含 'SwitchID' 表头的工作表，不是有效的 DCS 数据表")
+    rows = read_rows_any(file_path, sheet_name)
+
+    header_idx = None
+    for idx, row in enumerate(rows[:300]):
+        ups = [_norm_cell(c).upper().replace(" ", "") for c in row]
+        if "SWITCHID" in ups or "SWITCH_ID" in ups:
+            header_idx = idx
+            break
+    if header_idx is None:
+        raise ValueError("未找到 'SwitchID' 表头，不是有效的 DCS 数据表")
+
+    headers = [_norm_cell(c).upper().replace(" ", "") for c in rows[header_idx]]
+
+    def col_of(*cands):
+        for cand in cands:
+            key = cand.upper().replace(" ", "")
+            for i, h in enumerate(headers):
+                if h == key:
+                    return i
+        return None
+
+    c_sid = col_of("SwitchID", "Switch_ID", "交换机编号", "交换机ID")
+    c_name = col_of("SwitchName", "Switch_Name", "交换机名称", "主机名")
+    c_station = col_of("Station", "车站", "集中区", "站名")
+    c_network = col_of("NetworkName", "Network_Name", "网络名称", "网络")
+    c_swip = col_of("SwitchIP", "Switch_IP", "交换机IP")
+    c_portnum = col_of("PortNum", "PortNbr", "Port_Nbr", "端口数")
+    c_portname = col_of("PortName", "Port_Name", "端口名称")
+    c_portid = col_of("PortID", "Port_ID", "端口号")
+    c_porttype = col_of("PortType", "Port_Type", "端口类型")
+    c_portdev = col_of("PortDev", "Port_Dev", "端口设备", "设备名称")
+    c_portip = col_of("PortIP", "Port_IP", "设备IP")
+
+    if c_sid is None:
+        raise ValueError("数据表缺少必需的 SwitchID（交换机编号）列")
+    if c_portid is None:
+        raise ValueError("数据表缺少必需的 PortID（端口号）列")
+
+    order = []
+    data = {}
+    dup_ports = 0
+
+    for idx in range(header_idx + 1, len(rows)):
+        row = rows[idx]
+
+        def cell(c):
+            if c is None or c >= len(row):
+                return ""
+            return _norm_cell(row[c])
+
+        first = cell(c_sid)
+        if first.startswith("["):
+            break
+        if first == "":
+            continue
+        sid_s = first[:-2] if first.endswith(".0") else first
+        if not sid_s.lstrip("-").isdigit():
+            continue
+        sid = int(sid_s)
+
+        if sid not in data:
+            data[sid] = {
+                "no": sid,
+                "hostname": cell(c_name),
+                "station": cell(c_station),
+                "network": cell(c_network),
+                "ip": cell(c_swip),
+                "portnum_raw": cell(c_portnum),
+                "ports": {},
+            }
+            order.append(sid)
+        item = data[sid]
+        if not item["hostname"]:
+            item["hostname"] = cell(c_name)
+        if not item["station"]:
+            item["station"] = cell(c_station)
+        if not item["network"]:
+            item["network"] = cell(c_network)
+        if not item["portnum_raw"]:
+            item["portnum_raw"] = cell(c_portnum)
+
+        pid_s = cell(c_portid)
+        if pid_s == "":
+            continue
+        pid_s = pid_s[:-2] if pid_s.endswith(".0") else pid_s
+        if not pid_s.isdigit():
+            continue
+        pid = int(pid_s)
+        if pid in item["ports"]:
+            dup_ports += 1
+            continue
+        item["ports"][pid] = {
+            "port_id": pid,
+            "port_name": cell(c_portname),
+            "port_type": cell(c_porttype),
+            "dev": cell(c_portdev),
+            "ip": cell(c_portip),
+        }
+
+    switches = []
+    port_mapping = {}
+    for sid in order:
+        item = data[sid]
+        pids = sorted(item["ports"].keys())
+        raw = item["portnum_raw"]
+        try:
+            num_val = int(float(raw)) if raw else 0
+        except Exception:
+            num_val = 0
+        max_id = max(pids) if pids else 0
+        if port_count_mode == PORT_COUNT_MODE_MAXID:
+            total = max_id
+        else:
+            total = num_val if num_val > 0 else max_id
+        if total < max_id:
+            total = max_id            # 端口号超出 PortNum 时以最大端口号为准
+        key = f"{line}:{sid}"
+        switches.append({
+            "no": sid,
+            "key": key,
+            "line": line,
+            "hostname": item["hostname"],
+            "station": item["station"],
+            "network": item["network"],
+            "ip": item["ip"],
+            "nmsno": 0,
+            "port_mask": raw,
+            "total_ports": total,
+            "ports": [item["ports"][p] for p in pids],
+        })
+        port_mapping[key] = {p: item["ports"][p]["dev"] for p in pids}
+
+    if not switches:
+        raise ValueError("未解析到任何交换机（请检查 SwitchID / PortID 列）")
+    switches.sort(key=lambda x: x["no"])
+    return switches, port_mapping, {"sheet": sheet_name, "dup_ports": dup_ports}
+
+
+def derive_points_from_mapping(switches, line=LINE_MAIN, kind="AP"):
+    """未提供点表时，按端口映射中的设备名前缀（AP* / WAC*）推导 AP / WAC 列表。
+
+    同名设备（双网双归属到两台交换机）只计一次。
+    """
+    kind = (kind or "AP").upper()
+    items = []
+    seen = set()
+    dup = 0
+    for sw in switches:
+        for p in sorted(sw.get("ports", []), key=lambda x: int(x["port_id"])):
+            name = clean_cell(p.get("dev"))
+            if not name:
+                continue
+            up = name.upper()
+            if kind == "AP":
+                if not up.startswith("AP"):
+                    continue
+            else:
+                if not (up.startswith("WAC") or up.startswith("AC")):
+                    continue
+            if up in seen:
+                dup += 1
+                continue
+            seen.add(up)
+            items.append({
+                "no": len(items) + 1,
+                "name": name,
+                "ip": clean_cell(p.get("ip")),
+                "zone": sw.get("station", ""),
+                "net": sw.get("network", ""),
+                "km": "", "direction": "", "train": "",
+                "onboard": ("车载" in name) or ("_CLIENT" in up),
+                "sheet": "端口映射推导",
+                "line": line,
+                "status": 0,
+                "enabled": True,
+                "switch": sw.get("hostname", ""),
+                "port": p.get("port_id"),
+            })
+    return items, dup
 
 
 def load_point_table(file_path, kind, sheet_name):
@@ -1224,10 +1453,10 @@ def build_packet_disney(switches, port_mapping, aps, wacs, custom_status=None,
                         nms_version=None, nms_index=0x00, pad_blocks=True):
     """生成 Disney 报文。
 
-    switches       : 该线路交换机列表（含 no/hostname/total_ports）
-    port_mapping   : {交换机编号: {端口号: 设备名}}
+    switches       : 该线路交换机列表（含 no/key/hostname/total_ports）
+    port_mapping   : {交换机key: {端口号: 设备名}}（key 缺省时回退为 no）
     aps / wacs     : 该线路 AP / WAC 列表（含 status: 0正常 1故障 2关闭）
-    custom_status  : {交换机编号: (整机状态0~3, {端口号: 0正常 1故障 2超标})}
+    custom_status  : {交换机key: (整机状态0~3, {端口号: 0正常 1故障 2超标})}
     """
     HEADER = 0xAA
     END = 0x55
@@ -1284,21 +1513,22 @@ def build_packet_disney(switches, port_mapping, aps, wacs, custom_status=None,
     sw_infos = []
     for sw in switches:
         no = int(sw["no"])
+        sw_key = sw.get("key", no)
         total_ports = int(sw.get("total_ports", 0))
         if total_ports <= 0:
-            total_ports = len(port_mapping.get(no, {}))
+            total_ports = len(port_mapping.get(sw_key, {}))
 
         sw_status = 0
         port_status = {}
-        if custom_status and no in custom_status:
-            sw_status = int(custom_status[no][0])
-            port_status = custom_status[no][1] or {}
+        if custom_status and sw_key in custom_status:
+            sw_status = int(custom_status[sw_key][0])
+            port_status = custom_status[sw_key][1] or {}
         if sw_status not in DISNEY_SW_STATUS:
             sw_status = 0
 
         bw.write(DISNEY_SW_STATUS[sw_status], 2)
 
-        sw_map = port_mapping.get(no, {})
+        sw_map = port_mapping.get(sw_key, {})
         ports = []
         summary = {0: 0, 1: 0, 2: 0}
         for port_no in range(1, total_ports + 1):
@@ -1310,7 +1540,9 @@ def build_packet_disney(switches, port_mapping, aps, wacs, custom_status=None,
             ports.append({"port_no": port_no, "status": pst, "dev": sw_map.get(port_no, "")})
 
         sw_infos.append({
-            "no": no, "hostname": sw.get("hostname", ""), "station": sw.get("station", ""),
+            "no": no, "key": sw_key,
+            "hostname": sw.get("hostname", ""), "station": sw.get("station", ""),
+            "network": sw.get("network", ""),
             "total_ports": total_ports, "sw_status": sw_status,
             "summary": summary, "ports": ports
         })
@@ -1427,17 +1659,21 @@ class NMSApp(tk.Tk):
         "ap_file": "ap_file",
         "wac_file": "wac_file",
         "local_ip_main": "local_ip_main",
-        "local_ip_shd": "local_ip_shd"
+        "local_ip_shd": "local_ip_shd",
+        "data_file_main": "data_file_main",
+        "data_file_shd": "data_file_shd"
     }
 
     def __init__(self):
         super().__init__()
-        self.title("DCS协议报文工具 v3.1（新增 Disney 版本）")
-        self.geometry("1360x800")
+        self.title("DCS协议报文工具 v3.2（Disney 单文件版：配置+映射同表）")
+        self.geometry("1400x800")
         self.set_window_icon()
 
         self.data_file = tk.StringVar()
         self.mapping_file = tk.StringVar()
+        self.data_file_main = tk.StringVar()
+        self.data_file_shd = tk.StringVar()
         self.ap_file = tk.StringVar()
         self.wac_file = tk.StringVar()
         self.local_ip = tk.StringVar()
@@ -1467,6 +1703,8 @@ class NMSApp(tk.Tk):
             "nms_index_main": 0,
             "nms_index_test": 1,
             "pad_blocks": True,
+            "port_count_mode": PORT_COUNT_MODE_PORTNUM,
+            "derive_points": True,
         }
         self.disney_packets = {}
         self._send_sock_main = None
@@ -1516,7 +1754,8 @@ class NMSApp(tk.Tk):
     def load_config(self):
         defaults = {"local_ip": "", "target_ip": "127.0.0.1", "target_port": "10010",
                     "interval_ms": "1000", "data_file": "", "mapping_file": "",
-                    "ap_file": "", "wac_file": "", "local_ip_main": "", "local_ip_shd": ""}
+                    "ap_file": "", "wac_file": "", "local_ip_main": "", "local_ip_shd": "",
+                    "data_file_main": "", "data_file_shd": ""}
         try:
             cfg = self._read_registry()
         except Exception as e:
@@ -1688,13 +1927,14 @@ class NMSApp(tk.Tk):
         tree_frame.rowconfigure(0, weight=1)
         tree_frame.columnconfigure(0, weight=1)
 
-        columns = ("选择", "编号", "主机名", "车站", "端口数", "整机状态", "端口设置")
+        columns = ("选择", "编号", "线路", "主机名", "车站", "端口数", "整机状态", "端口设置")
         self.tree = ttk.Treeview(tree_frame, columns=columns, show='headings')
-        for c, t, w in [("选择","选择",50),("编号","编号",70),("主机名","主机名",150),
-                        ("车站","车站",100),("端口数","端口数",70),
+        for c, t, w in [("选择","选择",50),("编号","编号",70),("线路","线路",60),
+                        ("主机名","主机名",160),("车站","车站",90),("端口数","端口数",70),
                         ("整机状态","整机状态",100),("端口设置","端口设置",80)]:
             self.tree.heading(c, text=t)
-            self.tree.column(c, width=w, anchor='center' if c != "主机名" and c != "车站" else 'w')
+            self.tree.column(c, width=w,
+                             anchor='w' if c in ("主机名", "车站") else 'center')
         self.tree.bind("<ButtonRelease-1>", self.on_tree_click)
 
         vsb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
@@ -1815,6 +2055,11 @@ class NMSApp(tk.Tk):
     def _is_disney(self):
         return (self.version or self.version_var.get()) == "Disney"
 
+    @staticmethod
+    def _sw_status_key(sw):
+        """状态字典键：Disney 用「线路:编号」避免正线 / 试车线编号冲突，其余版本用编号。"""
+        return sw.get("key") or sw["no"]
+
     def refresh_point_trees(self):
         for tree, items in ((self.ap_tree, self.ap_list), (self.wac_tree, self.wac_list)):
             if tree is None:
@@ -1929,11 +2174,11 @@ class NMSApp(tk.Tk):
             self._log(f"全局整机状态预选: {text}（暂无设备）")
             return
         for sw in self.all_switches:
-            no = sw["no"]
-            if no in self.switch_status:
-                self.switch_status[no] = (sw_status, self.switch_status[no][1])
+            key = self._sw_status_key(sw)
+            if key in self.switch_status:
+                self.switch_status[key] = (sw_status, self.switch_status[key][1])
             else:
-                self.switch_status[no] = (sw_status, {})
+                self.switch_status[key] = (sw_status, {})
         children = self.tree.get_children()
         for idx, sw in enumerate(self.all_switches):
             if idx < len(children):
@@ -1947,20 +2192,20 @@ class NMSApp(tk.Tk):
             self._log(f"全局端口状态预选: {text}（暂无设备）")
             return
         for sw in self.all_switches:
-            no = sw["no"]
+            key = self._sw_status_key(sw)
             if self.version == 'Disney':
                 ports = list(range(1, int(sw.get("total_ports", 0)) + 1))
             elif self.version in ('V3.0', 'V4.0', 'V6.0'):
                 ports = [p['port_id'] for p in sw['ports']]
             else:
-                ports = list(self.port_mapping.get(no, {}).keys())
+                ports = list(self.port_mapping.get(key, {}).keys())
             if not ports:
                 continue
             port_dict = {p: port_status for p in ports}
-            if no in self.switch_status:
-                self.switch_status[no] = (self.switch_status[no][0], port_dict)
+            if key in self.switch_status:
+                self.switch_status[key] = (self.switch_status[key][0], port_dict)
             else:
-                self.switch_status[no] = (0, port_dict)
+                self.switch_status[key] = (0, port_dict)
         self._log(f"全局统一端口状态已更新为: {text}")
 
     # ---------- 文件选择 ----------
@@ -1976,10 +2221,14 @@ class NMSApp(tk.Tk):
             ttk.Button(r, text="浏览...", command=cmd).pack(side='left')
 
         if version == "Disney":
-            add_row("配置文件:", self.data_file, self.select_data_file)
-            add_row("映射文件:", self.mapping_file, self.select_mapping_file)
-            add_row("AP点表:", self.ap_file, self.select_ap_file)
-            add_row("WAC点表:", self.wac_file, self.select_wac_file)
+            add_row("正线文件:", self.data_file_main, self.select_data_file_main)
+            add_row("试车线文件:", self.data_file_shd, self.select_data_file_shd)
+            add_row("AP点表(可选):", self.ap_file, self.select_ap_file)
+            add_row("WAC点表(可选):", self.wac_file, self.select_wac_file)
+            r = ttk.Frame(self.file_frame); r.pack(fill='x')
+            ttk.Label(r, text="　每个数据文件同时包含交换机与端口映射（[SwitchAndPort] 平表）；"
+                              "不选 AP/WAC 点表时按端口映射设备名自动推导",
+                      foreground="gray").pack(side='left')
         elif version == "V1.0":
             add_row("配置文件:", self.data_file, self.select_data_file)
             add_row("映射文件:", self.mapping_file, self.select_mapping_file)
@@ -2003,6 +2252,22 @@ class NMSApp(tk.Tk):
                 self._try_load_when_ready()
             else:
                 self.load_data()
+
+    def select_data_file_main(self):
+        file = filedialog.askopenfilename(
+            title="选择正线数据文件（交换机 + 端口映射同表）",
+            filetypes=[("Excel 文件", "*.xlsx *.xlsm *.xls"), ("所有文件", "*.*")])
+        if file:
+            self.data_file_main.set(file)
+            self._try_load_when_ready()
+
+    def select_data_file_shd(self):
+        file = filedialog.askopenfilename(
+            title="选择试车线数据文件（交换机 + 端口映射同表）",
+            filetypes=[("Excel 文件", "*.xlsx *.xlsm *.xls"), ("所有文件", "*.*")])
+        if file:
+            self.data_file_shd.set(file)
+            self._try_load_when_ready()
 
     def select_mapping_file(self):
         file = filedialog.askopenfilename(
@@ -2031,18 +2296,14 @@ class NMSApp(tk.Tk):
     def _try_load_when_ready(self):
         v = self.version_var.get()
         if v == "Disney":
-            if self.data_file.get() and self.mapping_file.get() and self.ap_file.get() and self.wac_file.get():
+            if self.data_file_main.get() and self.data_file_shd.get():
                 self.load_data()
             else:
                 miss = []
-                if not self.data_file.get():
-                    miss.append("配置文件")
-                if not self.mapping_file.get():
-                    miss.append("映射文件")
-                if not self.ap_file.get():
-                    miss.append("AP点表")
-                if not self.wac_file.get():
-                    miss.append("WAC点表")
+                if not self.data_file_main.get():
+                    miss.append("正线文件")
+                if not self.data_file_shd.get():
+                    miss.append("试车线文件")
                 self._set_status("请继续选择：" + "、".join(miss))
         else:
             if self.data_file.get() and self.mapping_file.get():
@@ -2143,8 +2404,8 @@ class NMSApp(tk.Tk):
         selected = [self.all_switches[i] for i in sorted(self.selected_indices)]
         custom = {}
         for sw in selected:
-            no = sw["no"]
-            custom[no] = self.switch_status.get(no, (0, {}))
+            key = self._sw_status_key(sw)
+            custom[key] = self.switch_status.get(key, (0, {}))
 
         if self.version == 'V6.0':
             packet, _, _ = build_packet_v6(selected, custom, self.v6_config)
@@ -2162,7 +2423,8 @@ class NMSApp(tk.Tk):
                if self.all_switches[i].get("line", LINE_MAIN) == line]
         aps = [a for a in self.ap_list if a.get("line", LINE_MAIN) == line and a.get("enabled", True)]
         wacs = [w for w in self.wac_list if w.get("line", LINE_MAIN) == line and w.get("enabled", True)]
-        custom = {sw["no"]: self.switch_status.get(sw["no"], (0, {})) for sw in sws}
+        custom = {self._sw_status_key(sw): self.switch_status.get(self._sw_status_key(sw), (0, {}))
+                  for sw in sws}
         return sws, aps, wacs, custom
 
     def _build_disney_packets(self):
@@ -2170,7 +2432,7 @@ class NMSApp(tk.Tk):
         if not self.selected_indices:
             raise ValueError("请至少选择一台交换机（正线 / 试车线）")
         if not self.ap_list and not self.wac_list:
-            raise ValueError("AP / WAC 列表为空，请先加载 AP点表 与 WAC点表")
+            self._log("注意: AP / WAC 列表均为空，报文 AP 段与 AC 段数量将为 0")
 
         result = {}
         for line in (LINE_MAIN, LINE_TEST):
@@ -2407,66 +2669,101 @@ class NMSApp(tk.Tk):
             self._loading = False
 
     def _load_disney_data(self):
-        cfg_file = self.data_file.get().strip()
-        map_file = self.mapping_file.get().strip()
+        """Disney 单文件模式：正线 / 试车线各一份「交换机 + 端口映射」合表。"""
+        files = {LINE_MAIN: self.data_file_main.get().strip(),
+                 LINE_TEST: self.data_file_shd.get().strip()}
         ap_file = self.ap_file.get().strip()
         wac_file = self.wac_file.get().strip()
 
-        for label, path in (("配置文件", cfg_file), ("映射文件", map_file),
-                            ("AP点表", ap_file), ("WAC点表", wac_file)):
-            if not path:
-                self._set_status(f"请选择{label}")
+        for line in (LINE_MAIN, LINE_TEST):
+            if not files[line]:
+                self._set_status(f"请选择{LINE_NAME[line]}数据文件")
                 return
-            if not os.path.exists(path):
+            if not os.path.exists(files[line]):
+                messagebox.showerror("错误",
+                                     f"{LINE_NAME[line]}数据文件不存在：\n{files[line]}", parent=self)
+                return
+        for label, path in (("AP点表", ap_file), ("WAC点表", wac_file)):
+            if path and not os.path.exists(path):
                 messagebox.showerror("错误", f"{label}不存在：\n{path}", parent=self)
                 return
 
-        sheet_ne = self.find_sheet(cfg_file, DISNEY_SWITCH_SHEET_NAMES)
-        if sheet_ne is None:
-            sheet_ne = self.select_sheet_dialog(get_sheet_names_any(cfg_file),
-                                                "未匹配到交换机配置Sheet，请手动选择")
-            if sheet_ne is None:
-                return
-
-        sheet_rel = self.find_sheet(map_file, MAPPING_SHEET_NAMES)
-        if sheet_rel is None:
-            sheet_rel = self.select_sheet_dialog(get_sheet_names_any(map_file),
-                                                 "未匹配到端口映射Sheet，请手动选择")
-            if sheet_rel is None:
-                return
-
-        # 交换机 + 端口映射（与 V1.0 相同的数据来源）
-        switches = load_switches_disney(cfg_file, sheet_ne)
-        port_mapping = load_port_mapping_v1(map_file, sheet_rel)
-
-        # AP / WAC 点表（正线、试车线分别读取）
-        ap_list, wac_list = [], []
+        mode = self.disney_config.get("port_count_mode", PORT_COUNT_MODE_PORTNUM)
+        switches, port_mapping = [], {}
         warn = []
+
         for line in (LINE_MAIN, LINE_TEST):
-            ap_sheets = pick_point_sheets(ap_file, line, "AP")
-            if not ap_sheets:
-                warn.append(f"AP点表缺少{LINE_NAME[line]}工作表")
-            for sh in ap_sheets:
-                for it in load_point_table(ap_file, "AP", sh):
-                    it["line"] = line
-                    it.setdefault("status", 0)
-                    it.setdefault("enabled", True)
-                    ap_list.append(it)
+            path = files[line]
+            sheet = find_switch_port_sheet(path)
+            if sheet is None:
+                sheet = self.select_sheet_dialog(
+                    get_sheet_names_any(path),
+                    f"{LINE_NAME[line]}文件中未找到 SwitchID 表头，请手动选择工作表")
+                if sheet is None:
+                    return
+            sws, pmap, stats = load_switch_port_table(path, sheet, line, mode)
+            switches.extend(sws)
+            port_mapping.update(pmap)
+            self._log(f"{LINE_NAME[line]}：{os.path.basename(path)} / 工作表「{sheet}」→ "
+                      f"{len(sws)} 台交换机，"
+                      f"{sum(len(v) for v in pmap.values())} 个已配置端口")
+            if stats.get("dup_ports"):
+                warn.append(f"{LINE_NAME[line]}数据表中发现 {stats['dup_ports']} 个重复端口"
+                            f"（同一交换机同一端口号重复出现，已保留首次出现的设备）")
 
-            wac_sheets = pick_point_sheets(wac_file, line, "WAC")
-            if not wac_sheets:
-                warn.append(f"WAC点表缺少{LINE_NAME[line]}工作表")
-            for sh in wac_sheets:
-                for it in load_point_table(wac_file, "WAC", sh):
-                    it["line"] = line
-                    it.setdefault("status", 0)
-                    it.setdefault("enabled", True)
-                    wac_list.append(it)
+        # AP / WAC 点表（可选，正线、试车线分别读取）
+        ap_list, wac_list = [], []
+        if ap_file:
+            for line in (LINE_MAIN, LINE_TEST):
+                ap_sheets = pick_point_sheets(ap_file, line, "AP")
+                if not ap_sheets:
+                    warn.append(f"AP点表缺少{LINE_NAME[line]}工作表")
+                for sh in ap_sheets:
+                    for it in load_point_table(ap_file, "AP", sh):
+                        it["line"] = line
+                        it.setdefault("status", 0)
+                        it.setdefault("enabled", True)
+                        ap_list.append(it)
+        if wac_file:
+            for line in (LINE_MAIN, LINE_TEST):
+                wac_sheets = pick_point_sheets(wac_file, line, "WAC")
+                if not wac_sheets:
+                    warn.append(f"WAC点表缺少{LINE_NAME[line]}工作表")
+                for sh in wac_sheets:
+                    for it in load_point_table(wac_file, "WAC", sh):
+                        it["line"] = line
+                        it.setdefault("status", 0)
+                        it.setdefault("enabled", True)
+                        wac_list.append(it)
 
+        # 未提供点表时，从端口映射中的设备名（AP* / WAC*）推导
+        derived_ap = derived_wac = skip_dup = 0
+        if self.disney_config.get("derive_points", True):
+            if not ap_list:
+                for line in (LINE_MAIN, LINE_TEST):
+                    line_sws = [s for s in switches if s["line"] == line]
+                    items, dup = derive_points_from_mapping(line_sws, line, "AP")
+                    ap_list.extend(items)
+                    derived_ap += len(items)
+                    skip_dup += dup
+                if derived_ap:
+                    self._log(f"未加载 AP点表：已按端口映射设备名推导 AP {derived_ap} 个"
+                              f"（可在 AP列表 中禁用不需要的项）")
+            if not wac_list:
+                for line in (LINE_MAIN, LINE_TEST):
+                    line_sws = [s for s in switches if s["line"] == line]
+                    items, dup = derive_points_from_mapping(line_sws, line, "WAC")
+                    wac_list.extend(items)
+                    derived_wac += len(items)
+                    skip_dup += dup
+                if derived_wac:
+                    self._log(f"未加载 WAC点表：已按端口映射设备名推导 WAC {derived_wac} 个")
+        if skip_dup:
+            warn.append(f"推导 AP/WAC 时发现 {skip_dup} 处同名设备（双网双归属），已按一个设备计算")
         if not ap_list:
-            raise ValueError("未从 AP点表 解析到任何 AP，请检查表头（序号 / AP名称 / IP地址 / 所属集中区 / 网络）")
+            warn.append("AP 列表为空，报文 AP 段数量将为 0")
         if not wac_list:
-            raise ValueError("未从 WAC点表 解析到任何 WAC，请检查表头（序号 / WAC名称 / IP地址 / 所属集中区 / 网络）")
+            warn.append("WAC 列表为空，报文 AC 段数量将为 0")
 
         self.all_switches = switches
         self.port_mapping = port_mapping
@@ -2475,12 +2772,6 @@ class NMSApp(tk.Tk):
         self.version = "Disney"
         self.selected_indices.clear()
         self.switch_status.clear()
-
-        # 默认 NMS 编号取配置表中该线路第一台交换机的 NMSNO
-        for line, key in ((LINE_MAIN, "nms_index_main"), (LINE_TEST, "nms_index_test")):
-            nos = [sw.get("nmsno", 0) for sw in switches if sw.get("line") == line]
-            if nos:
-                self.disney_config[key] = int(nos[0])
 
         self.refresh_tree()
         self.refresh_point_trees()
@@ -2492,12 +2783,16 @@ class NMSApp(tk.Tk):
         wac_main = sum(1 for w in wac_list if w["line"] == LINE_MAIN)
         wac_test = sum(1 for w in wac_list if w["line"] == LINE_TEST)
 
-        msg = (f"加载成功 (Disney)：交换机 {len(switches)} 台"
+        msg = (f"加载成功 (Disney 单文件)：交换机 {len(switches)} 台"
                f"（正线{n_main}/试车线{n_test}），AP {len(ap_list)} 个"
                f"（正线{ap_main}/试车线{ap_test}），WAC {len(wac_list)} 个"
                f"（正线{wac_main}/试车线{wac_test}）")
         self._set_status(msg)
         self._log(msg)
+        port_mode_txt = "PortNum列" if mode != PORT_COUNT_MODE_MAXID else "映射最大PortID"
+        self._log(f"端口数取值来源：{port_mode_txt}；"
+                  f"NMS_INDEX：正线 {self.disney_config.get('nms_index_main', 0)} / "
+                  f"试车线 {self.disney_config.get('nms_index_test', 1)}")
         for w in warn:
             self._log(f"注意: {w}")
         self.select_all()
@@ -2507,14 +2802,16 @@ class NMSApp(tk.Tk):
             self.tree.delete(item)
         for idx, sw in enumerate(self.all_switches):
             sw_status_str = "正常"
-            if idx in self.selected_indices and sw["no"] in self.switch_status:
-                sw_status_str = SW_STATUS_TEXTS[self.switch_status[sw["no"]][0]]
+            key = self._sw_status_key(sw)
+            if idx in self.selected_indices and key in self.switch_status:
+                sw_status_str = SW_STATUS_TEXTS[self.switch_status[key][0]]
             if self.version in ('V3.0', 'V4.0', 'V6.0'):
                 port_count = len(sw.get('ports', []))
             else:
                 port_count = sw.get('total_ports', 0)
+            line_text = LINE_NAME.get(sw.get("line"), "") if self.version == 'Disney' else ""
             self.tree.insert("", "end",
-                             values=("☐", sw["no"], sw["hostname"], sw["station"],
+                             values=("☐", sw["no"], line_text, sw["hostname"], sw["station"],
                                      port_count, sw_status_str, "设置端口"),
                              tags=(str(idx),))
 
@@ -2523,29 +2820,31 @@ class NMSApp(tk.Tk):
         if region != "cell":
             return
         col_index = int(self.tree.identify_column(event.x).replace("#", "")) - 1
+        cols = list(self.tree["columns"])
+        col_name = cols[col_index] if 0 <= col_index < len(cols) else ""
         item = self.tree.identify_row(event.y)
         if not item:
             return
         idx = int(self.tree.item(item, "tags")[0])
         sw = self.all_switches[idx]
-        no = sw["no"]
+        key = self._sw_status_key(sw)
 
-        if col_index == 0:
+        if col_name == "选择":
             if idx in self.selected_indices:
                 self.selected_indices.remove(idx)
                 self.tree.set(item, column="选择", value="☐")
             else:
                 self.selected_indices.add(idx)
                 self.tree.set(item, column="选择", value="☑")
-                if no not in self.switch_status:
-                    self.switch_status[no] = (self.global_sw_var.get(), {})
+                if key not in self.switch_status:
+                    self.switch_status[key] = (self.global_sw_var.get(), {})
             self._set_status(f"已选择 {len(self.selected_indices)} 台设备")
-        elif col_index == 5:
+        elif col_name == "整机状态":
             if idx not in self.selected_indices:
                 messagebox.showinfo("提示", "请先选中该设备", parent=self)
                 return
             self.open_sw_status_menu(idx)
-        elif col_index == 6:
+        elif col_name == "端口设置":
             if idx not in self.selected_indices:
                 messagebox.showinfo("提示", "请先选中该设备", parent=self)
                 return
@@ -2553,17 +2852,17 @@ class NMSApp(tk.Tk):
 
     def open_sw_status_menu(self, idx):
         sw = self.all_switches[idx]
-        no = sw["no"]
-        current = self.switch_status.get(no, (0, {}))[0] if no in self.switch_status else 0
+        key = self._sw_status_key(sw)
+        current = self.switch_status.get(key, (0, {}))[0] if key in self.switch_status else 0
 
         win = Toplevel(self)
-        win.title(f"整机状态设置 - {no} {sw['hostname']}")
+        win.title(f"整机状态设置 - {sw['no']} {sw['hostname']}")
         win.transient(self)
         win.grab_set()
 
         var = tk.IntVar(value=current)
         frame = ttk.Frame(win); frame.pack(fill='both', expand=True, padx=15, pady=12)
-        ttk.Label(frame, text=f"交换机 {no} ({sw['hostname']})：",
+        ttk.Label(frame, text=f"交换机 {sw['no']} ({sw['hostname']})：",
                   font=("Arial", 10, "bold")).pack(anchor='w', pady=(0, 8))
         row = ttk.Frame(frame); row.pack(fill='x')
         for text, val in [("整机故障", 1), ("高负载", 2), ("端口异常", 3), ("正常", 0)]:
@@ -2571,10 +2870,10 @@ class NMSApp(tk.Tk):
 
         def save():
             st = var.get()
-            if no in self.switch_status:
-                self.switch_status[no] = (st, self.switch_status[no][1])
+            if key in self.switch_status:
+                self.switch_status[key] = (st, self.switch_status[key][1])
             else:
-                self.switch_status[no] = (st, {})
+                self.switch_status[key] = (st, {})
             self.tree.set(self.tree.get_children()[idx], column="整机状态",
                           value=SW_STATUS_TEXTS[st])
             win.destroy()
@@ -2586,25 +2885,25 @@ class NMSApp(tk.Tk):
 
     def open_port_settings(self, idx):
         sw = self.all_switches[idx]
-        no = sw["no"]
+        key = self._sw_status_key(sw)
         if self.version == 'Disney':
-            dev_map = self.port_mapping.get(no, {})
+            dev_map = self.port_mapping.get(key, {})
             mapped_ports = list(range(1, int(sw.get("total_ports", 0)) + 1))
             port_dev_map = {p: dev_map.get(p, "") for p in mapped_ports}
         elif self.version in ('V3.0', 'V4.0', 'V6.0'):
             mapped_ports = sorted([p['port_id'] for p in sw['ports']])
             port_dev_map = {p['port_id']: p['dev'] for p in sw['ports']}
         else:
-            mapped_ports = sorted(self.port_mapping.get(no, {}).keys())
-            port_dev_map = self.port_mapping.get(no, {})
+            mapped_ports = sorted(self.port_mapping.get(key, {}).keys())
+            port_dev_map = self.port_mapping.get(key, {})
         if not mapped_ports:
-            messagebox.showinfo("提示", f"交换机 {no} 没有配置端口", parent=self)
+            messagebox.showinfo("提示", f"交换机 {sw['no']} 没有配置端口", parent=self)
             return
 
-        current = self.switch_status.get(no, (0, {}))[1] if no in self.switch_status else {}
+        current = self.switch_status.get(key, (0, {}))[1] if key in self.switch_status else {}
 
         win = Toplevel(self)
-        win.title(f"端口状态设置 - {no} {sw['hostname']}")
+        win.title(f"端口状态设置 - {sw['no']} {sw['hostname']}")
         win.transient(self)
         win.grab_set()
 
@@ -2625,16 +2924,16 @@ class NMSApp(tk.Tk):
         canvas.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
 
         def set_port_status(port_id, value):
-            if no not in self.switch_status:
-                self.switch_status[no] = (0, {})
-            sw_st, pd_ = self.switch_status[no]
+            if key not in self.switch_status:
+                self.switch_status[key] = (0, {})
+            sw_st, pd_ = self.switch_status[key]
             pd_[port_id] = value
-            self.switch_status[no] = (sw_st, pd_)
+            self.switch_status[key] = (sw_st, pd_)
 
         for p in mapped_ports:
             row = ttk.Frame(inner); row.pack(fill='x', pady=3, padx=5)
-            dev = port_dev_map.get(p, "未知设备")
-            ttk.Label(row, text=f"端口 {p}（{dev}）:", width=22, anchor='w').pack(side='left', padx=5)
+            dev = port_dev_map.get(p, "未知设备") or "（未接设备）"
+            ttk.Label(row, text=f"端口 {p}（{dev}）:", width=24, anchor='w').pack(side='left', padx=5)
             var = tk.IntVar(value=current.get(p, 0))
             for text, val in [("故障", 1), ("超标", 2), ("正常", 0)]:
                 ttk.Radiobutton(row, text=text, variable=var, value=val,
@@ -2643,9 +2942,9 @@ class NMSApp(tk.Tk):
 
         btn_frame = ttk.Frame(win); btn_frame.pack(pady=8)
         ttk.Button(btn_frame, text="完成",
-                   command=lambda: self._close_port_settings(win, no)).pack(side='left', padx=5)
-        win.protocol("WM_DELETE_WINDOW", lambda: self._close_port_settings(win, no))
-        self._center_window(win, 560, 520)
+                   command=lambda: self._close_port_settings(win, sw['no'])).pack(side='left', padx=5)
+        win.protocol("WM_DELETE_WINDOW", lambda: self._close_port_settings(win, sw['no']))
+        self._center_window(win, 600, 560)
 
     def _close_port_settings(self, win, no):
         try:
@@ -2666,9 +2965,9 @@ class NMSApp(tk.Tk):
         for idx in range(len(self.all_switches)):
             self.selected_indices.add(idx)
             self.tree.set(self.tree.get_children()[idx], column="选择", value="☑")
-            no = self.all_switches[idx]["no"]
-            if no not in self.switch_status:
-                self.switch_status[no] = (self.global_sw_var.get(), {})
+            key = self._sw_status_key(self.all_switches[idx])
+            if key not in self.switch_status:
+                self.switch_status[key] = (self.global_sw_var.get(), {})
         self._set_status(f"已选择 {len(self.selected_indices)} 台设备")
 
     def deselect_all(self):
@@ -2780,24 +3079,53 @@ class NMSApp(tk.Tk):
         win.grab_set()
         frame = ttk.Frame(win); frame.pack(fill='both', expand=True, padx=15, pady=12)
 
+        r = 0
         ttk.Label(frame, text="NMS编号（NMS_INDEX）",
-                  font=("Arial", 9, "bold")).grid(row=0, column=0, columnspan=2, sticky='w', pady=(0, 4))
-        ttk.Label(frame, text="正线 NMS_INDEX (0~255):").grid(row=1, column=0, sticky='w', pady=3)
+                  font=("Arial", 9, "bold")).grid(row=r, column=0, columnspan=2, sticky='w', pady=(0, 4))
+        r += 1
+        ttk.Label(frame, text="正线 NMS_INDEX (0~255):").grid(row=r, column=0, sticky='w', pady=3)
         v_main = tk.StringVar(value=str(self.disney_config.get("nms_index_main", 0)))
-        ttk.Entry(frame, textvariable=v_main, width=16).grid(row=1, column=1, padx=8, pady=3)
-        ttk.Label(frame, text="试车线 NMS_INDEX (0~255):").grid(row=2, column=0, sticky='w', pady=3)
+        ttk.Entry(frame, textvariable=v_main, width=16).grid(row=r, column=1, padx=8, pady=3)
+        r += 1
+        ttk.Label(frame, text="试车线 NMS_INDEX (0~255):").grid(row=r, column=0, sticky='w', pady=3)
         v_test = tk.StringVar(value=str(self.disney_config.get("nms_index_test", 1)))
-        ttk.Entry(frame, textvariable=v_test, width=16).grid(row=2, column=1, padx=8, pady=3)
+        ttk.Entry(frame, textvariable=v_test, width=16).grid(row=r, column=1, padx=8, pady=3)
+        r += 1
 
-        ttk.Label(frame, text="（默认取配置表 NMSNO：正线 0 / 试车线 1）",
-                  foreground="gray").grid(row=3, column=0, columnspan=2, sticky='w')
+        ttk.Separator(frame, orient=HORIZONTAL).grid(row=r, column=0, columnspan=2, sticky='ew', pady=8)
+        r += 1
+        ttk.Label(frame, text="端口数取值来源（每台交换机参与编码的端口个数）",
+                  font=("Arial", 9, "bold")).grid(row=r, column=0, columnspan=2, sticky='w', pady=(0, 4))
+        r += 1
+        cur_mode = self.disney_config.get("port_count_mode", PORT_COUNT_MODE_PORTNUM)
+        mode_var = tk.StringVar(
+            value="PortNum 列（推荐）" if cur_mode != PORT_COUNT_MODE_MAXID else "映射中最大 PortID")
+        ttk.Combobox(frame, textvariable=mode_var, state="readonly", width=22,
+                     values=["PortNum 列（推荐）", "映射中最大 PortID"]
+                     ).grid(row=r, column=0, columnspan=2, sticky='w', pady=3)
+        r += 1
+        ttk.Label(frame, text="PortNum 列 = 交换机物理端口数；最大 PortID 仅统计映射到的端口。\n"
+                              "若 PortNum 缺省或小于最大 PortID，自动以最大 PortID 为准。",
+                  foreground="gray", justify='left').grid(row=r, column=0, columnspan=2, sticky='w')
+        r += 1
 
-        ttk.Separator(frame, orient=HORIZONTAL).grid(row=4, column=0, columnspan=2, sticky='ew', pady=8)
+        ttk.Separator(frame, orient=HORIZONTAL).grid(row=r, column=0, columnspan=2, sticky='ew', pady=8)
+        r += 1
         pad_var = tk.BooleanVar(value=bool(self.disney_config.get("pad_blocks", True)))
         ttk.Checkbutton(frame, text="AP / AC 状态段不足整字节时补 0（对齐到整字节，协议要求）",
-                        variable=pad_var).grid(row=5, column=0, columnspan=2, sticky='w', pady=3)
+                        variable=pad_var).grid(row=r, column=0, columnspan=2, sticky='w', pady=3)
+        r += 1
         ttk.Label(frame, text="如 AP 数量×2bit 不是 8 的整数倍，则在 AP 段末尾补 0；AC 段同理",
-                  foreground="gray").grid(row=6, column=0, columnspan=2, sticky='w')
+                  foreground="gray").grid(row=r, column=0, columnspan=2, sticky='w')
+        r += 1
+
+        derive_var = tk.BooleanVar(value=bool(self.disney_config.get("derive_points", True)))
+        ttk.Checkbutton(frame, text="未选择 AP / WAC 点表时，按端口映射中的设备名自动推导（AP* / WAC*）",
+                        variable=derive_var).grid(row=r, column=0, columnspan=2, sticky='w', pady=3)
+        r += 1
+        ttk.Label(frame, text="同名设备（双网双归属到两台交换机）只计一次；推导结果可在 AP/WAC 列表中逐条禁用。",
+                  foreground="gray").grid(row=r, column=0, columnspan=2, sticky='w')
+        r += 1
 
         def save():
             try:
@@ -2808,15 +3136,26 @@ class NMSApp(tk.Tk):
                 self.disney_config["nms_index_main"] = m
                 self.disney_config["nms_index_test"] = t
                 self.disney_config["pad_blocks"] = bool(pad_var.get())
+                old_mode = self.disney_config.get("port_count_mode", PORT_COUNT_MODE_PORTNUM)
+                self.disney_config["port_count_mode"] = (
+                    PORT_COUNT_MODE_MAXID if mode_var.get() == "映射中最大 PortID"
+                    else PORT_COUNT_MODE_PORTNUM)
+                self.disney_config["derive_points"] = bool(derive_var.get())
                 win.destroy()
-                self._log(f"Disney 参数已保存：正线NMS={m}，试车线NMS={t}，补位={self.disney_config['pad_blocks']}")
+                self._log(f"Disney 参数已保存：正线NMS={m}，试车线NMS={t}，"
+                          f"补位={self.disney_config['pad_blocks']}，"
+                          f"端口数来源={self.disney_config['port_count_mode']}，"
+                          f"推导AP/WAC={self.disney_config['derive_points']}")
+                if (self.version == "Disney" and self.all_switches
+                        and old_mode != self.disney_config["port_count_mode"]):
+                    self._log("提示: 端口数来源已变更，请重新加载文件（或重新选择文件）后生效")
             except Exception as e:
                 messagebox.showerror("参数错误", str(e), parent=win)
 
-        btn = ttk.Frame(frame); btn.grid(row=7, column=0, columnspan=2, pady=12)
+        btn = ttk.Frame(frame); btn.grid(row=r, column=0, columnspan=2, pady=12)
         ttk.Button(btn, text="保存", command=save).pack(side='left', padx=6)
         ttk.Button(btn, text="取消", command=win.destroy).pack(side='left', padx=6)
-        self._center_window(win, 560, 300)
+        self._center_window(win, 660, 430)
 
     # ---------- 显示辅助 ----------
     def _v6_status_text(self, v):
@@ -3374,7 +3713,8 @@ class NMSApp(tk.Tk):
         if not self.selected_indices:
             raise ValueError("请至少选择一台交换机")
         selected = [self.all_switches[i] for i in sorted(self.selected_indices)]
-        custom = {sw['no']: self.switch_status.get(sw['no'], (0, {})) for sw in selected}
+        custom = {self._sw_status_key(sw): self.switch_status.get(self._sw_status_key(sw), (0, {}))
+                  for sw in selected}
         if self.version == 'V6.0':
             return build_packet_v6(selected, custom, self.v6_config)
         if self.version == 'V4.0':

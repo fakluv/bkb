@@ -33,134 +33,142 @@ except ImportError:
 # ============================================================
 # 一、公共工具类
 # ============================================================
+# CRC32/MPEG-2 查表（多项式 0x04C11DB7，初值 0，输入输出均不反转）。
+# 原实现是逐位循环，大帧（几千字节）每秒算两次会明显占 CPU，这里改查表。
+def _build_crc32_table(poly=0x04C11DB7):
+    table = []
+    for i in range(256):
+        crc = i << 24
+        for _ in range(8):
+            crc = ((crc << 1) ^ poly) if crc & 0x80000000 else (crc << 1)
+            crc &= 0xFFFFFFFF
+        table.append(crc)
+    return tuple(table)
+
+
+_CRC32_TABLE = _build_crc32_table()
+
+# 一次性告警去重：同一类问题只在日志里提示一次，避免循环发送时刷屏。
+_WARNED = set()
+
+
+def _warn_once(key, msg):
+    if key in _WARNED:
+        return
+    if len(_WARNED) > 500:
+        _WARNED.clear()
+    _WARNED.add(key)
+    print(msg)
+
+
 class PublicFunc:
     def crc32_ccitt(self, data: bytes) -> int:
         crc = 0x00000000
-        poly = 0x04C11DB7
         for byte in data:
-            crc ^= byte << 24
-            for _ in range(8):
-                if crc & 0x80000000:
-                    crc = (crc << 1) ^ poly
-                else:
-                    crc <<= 1
-                crc &= 0xFFFFFFFF
+            crc = ((crc << 8) & 0xFFFFFFFF) ^ _CRC32_TABLE[((crc >> 24) ^ byte) & 0xFF]
         return crc
+
+    def _build_time_hex(self, old_time_hex, ori_time):
+        """按占位符长度生成时间字段；占位符里带 R 表示按字节反序。"""
+        stamp_time = time.localtime(ori_time)
+        part_time = ''.join(self.fix_str(hex(stamp_time[i])[2:]) for i in (1, 2, 3, 4, 5))
+        isreverse = 'R' in old_time_hex.upper()
+        time_len = len(old_time_hex.upper().replace('R', ''))
+
+        if time_len == 8:
+            hex_time = hex(int(ori_time))[2:]
+            if isreverse:
+                hex_time = self.str_reverse(hex_time)
+        elif time_len == 12:
+            time_year = self.fix_str(hex(stamp_time[0] - 2000)[2:])
+            hex_time = time_year + part_time
+            if isreverse:
+                hex_time = self.str_reverse(hex_time)
+        elif time_len in (14, 18):
+            time_year = self.fix_str(hex(stamp_time[0])[2:], 4)
+            if isreverse:
+                time_year = self.str_reverse(time_year)
+            hex_time = time_year + part_time
+            if time_len == 18:
+                ms_int = int(str(ori_time - int(ori_time))[2:5])
+                ms_hex = self.fix_str(hex(ms_int)[2:], 4)
+                if isreverse:
+                    ms_hex = self.str_reverse(ms_hex)
+                hex_time += ms_hex
+        else:
+            hex_time = hex(int(ori_time))[2:]
+            if isreverse:
+                hex_time = self.str_reverse(hex_time)
+        return hex_time
 
     def deal_data(self, data, fix_hour=0, israndomtime=False, isformat=True,
                   time_type=1, return_data_type=1):
+        """把带占位符的报文模板变成真实十六进制。
+
+        支持：`#...#` 注释、`[...]` 时间戳、`{...}` / `<...>` 帧边界（用于自动算长度）、
+        `(...)` 帧长度占位符（写几个 hex 字符就占几个字节，含 R 表示反序）、末尾 4 字节 CRC。
+        """
         return_time = []
-        regex = re.compile(r'(#)(.*?)(#)')
-        if isinstance(data, str):
-            data1 = regex.sub(r'', data)
-        else:
-            data1 = regex.sub(r'', data.decode('utf-8'))
+        text = data if isinstance(data, str) else data.decode('utf-8')
+        text = re.sub(r'#.*?#', '', text, flags=re.S)
+        text = text.replace('\n', '').replace('\t', '').replace(' ', '').upper()
+        text = (text.replace('（', '(').replace('）', ')')
+                    .replace('｛', '{').replace('｝', '}')
+                    .replace('＜', '<').replace('＞', '>'))
 
-        data2 = data1.upper().replace('\n', '').replace('\t', '')
-        data3 = data2.replace(" ", "")
-
-        ismiddlebracket = True
-        while ismiddlebracket:
-            if '[' in data3 and ']' in data3:
-                start_index = data3.index('[')
-                end_index = data3.index(']')
-                old_time_hex = data3[start_index + 1:end_index]
-
-                if time_type == 1:
-                    hour = random.randint(0, 30 * 24) if israndomtime else fix_hour
-                    ori_time = int(time.time()) - hour * 3600
-                else:
-                    ori_time = time.time()
-
-                stamp_time = time.localtime(ori_time)
-                time_mon = hex(stamp_time[1])[2:]
-                time_day = hex(stamp_time[2])[2:]
-                time_hour = hex(stamp_time[3])[2:]
-                time_min = hex(stamp_time[4])[2:]
-                time_second = hex(stamp_time[5])[2:]
-                part_time = [self.fix_str(time_mon) + self.fix_str(time_day) +
-                             self.fix_str(time_hour) + self.fix_str(time_min) +
-                             self.fix_str(time_second)]
-
-                isreversetime = 'R' in old_time_hex.upper()
-                time_hex = old_time_hex.replace('R', '')
-                time_len = len(time_hex)
-
-                if time_len == 8:
-                    hex_time = hex(int(ori_time))[2:]
-                    if isreversetime:
-                        hex_time = self.str_reverse(hex_time)
-                elif time_len == 12:
-                    time_year = self.fix_str(hex(stamp_time[0] - 2000)[2:])
-                    hex_time = time_year + part_time[0]
-                    if isreversetime:
-                        hex_time = self.str_reverse(hex_time)
-                elif time_len == 14 or time_len == 18:
-                    time_year = self.fix_str(hex(stamp_time[0])[2:], 4)
-                    if isreversetime:
-                        time_year = self.str_reverse(time_year)
-                    hex_time = time_year + part_time[0]
-                    if time_len == 18:
-                        ms_int = int(str(ori_time - int(ori_time))[2:5])
-                        ms_hex = self.fix_str(hex(ms_int)[2:], 4)
-                        if isreversetime:
-                            ms_hex = self.str_reverse(ms_hex)
-                        hex_time += ms_hex
-                else:
-                    hex_time = hex(int(ori_time))[2:]
-                    if isreversetime:
-                        hex_time = self.str_reverse(hex_time)
-
-                return_time.append(int(ori_time))
-                data3 = data3[:start_index] + hex_time + data3[end_index + 1:]
+        # 1) 时间戳占位符：一条报文里允许出现多次
+        while True:
+            match = re.search(r'\[([^\]]*)\]', text)
+            if not match:
+                break
+            old_time_hex = match.group(1)
+            if time_type == 1:
+                hour = random.randint(0, 30 * 24) if israndomtime else fix_hour
+                ori_time = int(time.time()) - hour * 3600
             else:
-                ismiddlebracket = False
+                ori_time = time.time()
+            hex_time = self._build_time_hex(old_time_hex, ori_time)
+            return_time.append(int(ori_time))
+            text = text[:match.start()] + hex_time + text[match.end():]
 
-        data4 = data3
+        # 2) 帧边界：只取第一个，用于自动计算帧长度（原实现混用 data3/data4，两边都不一致）
         frame_len_int = 0
-        if '{' in data4 and '}' in data4:
-            start_idx = data3.index('{')
-            end_idx = data3.index('}')
-            frame = data3[start_idx + 1:end_idx]
-            frame_clean = re.sub(r'\(.*?\)', '', frame)
-            frame_len_int = int(len(frame_clean) / 2)
-            data4 = data4.replace('{', '').replace('}', '')
+        for left, right in (('{', '}'), ('<', '>')):
+            match = re.search(re.escape(left) + r'(.*?)' + re.escape(right), text, re.S)
+            if not match:
+                continue
+            frame_clean = re.sub(r'\([^()]*\)', '', match.group(1))
+            frame_len_int = len(frame_clean) // 2
+            text = text[:match.start()] + match.group(1) + text[match.end():]
+            break
 
-        if '<' in data4 and '>' in data4:
-            start_idx = data3.index('<')
-            end_idx = data3.index('>')
-            frame = data3[start_idx + 1:end_idx]
-            frame_clean = re.sub(r'\(.*?\)', '', frame)
-            frame_len_int = int(len(frame_clean) / 2)
-            data4 = data4.replace('<', '').replace('>', '')
-
-        data5 = data4.replace('（', '(').replace('）', ')')
-        if '(' in data5 and ')' in data5:
-            if frame_len_int != 0:
-                start_idx = data4.index('(')
-                end_idx = data4.index(')')
-                len_part = data4[start_idx:end_idx + 1]
-                len_byte = int(len(len_part.replace('R', '')) - 2)
-                len_hex = self.int_to_hex(frame_len_int, len_byte)
-                if 'R' in len_part:
+        # 3) 帧长度占位符 (...)
+        match = re.search(r'\(([^()]*)\)', text)
+        if match:
+            spec = match.group(1)
+            clean_spec = spec.replace('R', '')
+            if frame_len_int and clean_spec:
+                len_hex = self.int_to_hex(frame_len_int, max(2, len(clean_spec)))
+                if 'R' in spec:
                     len_hex = self.str_reverse(len_hex)
-                data5 = data4[:start_idx] + len_hex + data4[end_idx + 1:]
+                text = text[:match.start()] + len_hex + text[match.end():]
             else:
-                data5 = data4.replace('(', '').replace(')', '')
+                text = text[:match.start()] + text[match.end():]
 
-        hex_clean = data5.replace(' ', '').upper()
+        # 时间占位符替换会引入小写 hex，帧长度也可能来自小写表，这里统一大写后再取 hex
+        text = text.upper()
+        hex_clean = re.sub(r'[^0-9A-F]', '', text)
+        if not hex_clean:
+            raise ValueError('报文模板里没有有效十六进制内容')
+        if len(hex_clean) % 2:
+            raise ValueError(f'报文十六进制长度为奇数（{len(hex_clean)}），无法组帧')
         if len(hex_clean) >= 16:
-            try:
-                raw_bytes = bytes.fromhex(hex_clean)
-                crc_data = raw_bytes[3:-4]
-                crc_val = self.crc32_ccitt(crc_data)
-                crc_hex = crc_val.to_bytes(4, 'big').hex().upper()
-                hex_clean = hex_clean[:-8] + crc_hex
-            except Exception:
-                pass
-        data5 = hex_clean
+            raw_bytes = bytes.fromhex(hex_clean)
+            # 前 3 字节（aa + 帧长度）不参与校验，末尾 4 字节是 CRC 占位
+            crc_val = self.crc32_ccitt(raw_bytes[3:-4])
+            hex_clean = hex_clean[:-8] + crc_val.to_bytes(4, 'big').hex().upper()
 
-        return_data = self.data_format(data5) if isformat else data5
+        return_data = self.data_format(hex_clean) if isformat else hex_clean
         time_val = return_time[0] if return_time else 0
         return return_data if return_data_type == 1 else (return_data, time_val)
 
@@ -198,25 +206,22 @@ class PublicFunc:
         return self.fix_str(bin_str, num)
 
     def float_to_hex(self, f):
+        # 这两个分支都必须返回 4 字节（8 个 hex 字符）。原实现 0.0 会返回 '0'，
+        # 经 str_reverse 后直接变成空串，导致每个 0 值模拟量少 4 字节、整帧错位
+        # （“模拟量为0”勾选或未勾选点位时必然触发）。
         if '.' in str(f):
             val = struct.unpack('<I', struct.pack('<f', float(f)))[0]
-            return hex(val)[2:]
+            return self.fix_str(hex(val)[2:], 8)
         else:
             f_int = int(f)
-            f_hex = self.int_to_hex(abs(f_int))
+            f_hex = self.int_to_hex(abs(f_int), 8)
             if f_int >= 0:
                 return f_hex
             byte_num = int(len(f_hex) / 2)
             boundary = int('80' + '00' * (byte_num - 1), 16)
             real_val = float(f) + boundary
             bin_str = '1' + self.int_to_bin(int(real_val))[1:]
-            return self.int_to_hex(int(bin_str, 2))
-
-    def get_file_charset(self, file_path):
-        """读取完整文件进行编码探测，避免只检测文件头导致中文点位误判。"""
-        with open(file_path, 'rb') as f:
-            raw = f.read()
-        return chardet.detect(raw).get('encoding')
+            return self.int_to_hex(int(bin_str, 2), 8)
 
     def decode_text_file(self, file_path):
         """尽量可靠地识别常见点表编码；优先处理 BOM 和 UTF-8。"""
@@ -297,35 +302,59 @@ def pack_alarms_to_hex(alarm_count, is_alarm):
     return mask.to_bytes(byte_num, 'little').hex().upper()
 
 
+DECOR_CHARS = r'\-=_*~#|'
+
+
 def clean_point_name(line):
-    line = line.strip()
+    """把点表里的一行整理成点位名。
+
+    装饰性分隔行（如 `----- 告警量 -----`）必须彻底去掉；原实现用非贪婪的
+    `^---.*?---` 只会吃掉一部分，残留的 `--` 会被当成点位，导致后续告警位序整体偏移。
+    """
+    line = (line or '').strip()
+    if not line or re.fullmatch(r'[\s' + DECOR_CHARS + r']+', line):
+        return '未命名点位'
     line = re.sub(r'^\d+\s*[:：]\s*', '', line)
-    line = re.sub(r'^---.*?---', '', line)
+    # 首尾各一段装饰，中间是标题：整行丢弃
+    line = re.sub(r'^[' + DECOR_CHARS + r']{2,}.*?[' + DECOR_CHARS + r']{2,}$', '', line).strip()
     line = line.split(';')[0].strip()
-    return line if line else '未命名点位'
+    line = re.sub(r'^[' + DECOR_CHARS + r']{2,}', '', line).strip()
+    line = re.sub(r'[' + DECOR_CHARS + r']{2,}$', '', line).strip()
+    if not line or re.fullmatch(r'[\s' + DECOR_CHARS + r']+', line):
+        return '未命名点位'
+    return line
+
+
+def _compact(text):
+    """去掉装饰符号与空格再比较，保留中文，避免中文关键词被归一化成空/半截。"""
+    text = str(text or '').strip()
+    text = re.sub(r'[\s\-_=*#|:：\[\]（）()&]+', '', text)
+    return text.casefold()
 
 
 def find_section_index(lines, keyword):
-    def normalize(s):
-        return re.sub(r'[^A-Za-z0-9]', '', s).upper()
-    keyword_norm = normalize(keyword)
+    """按分区标题定位行号。
+
+    原实现用 `[^A-Za-z0-9]` 归一化，会把 `PMS_输出端子表` 压成 `PMS`，
+    从而匹配到任意“只剩 PMS 三个字母”的行，导致分区边界错位。
+    """
+    keyword_key = _compact(keyword)
+    if not keyword_key:
+        return -1
+    lines = lines or []
     for i, line in enumerate(lines):
-        if normalize(line) == keyword_norm:
+        if _compact(line) == keyword_key:
+            return i
+    # 标题行可能带后缀（如 “PMS_输出端子表(共12个)”），退化为包含匹配
+    for i, line in enumerate(lines):
+        if keyword_key in _compact(line):
             return i
     return -1
 
 
-def is_in_data(in_data, filter_data_list):
-    in_data_lower = in_data.lower()
-    for data in filter_data_list:
-        if data.lower() in in_data_lower:
-            return True
-    return False
-
-
 def find_title_index(module_data, keyword):
     for idx, line in enumerate(module_data):
-        cleaned = re.sub(r'[-]+', '', line).strip()
+        cleaned = re.sub(r'[-\s]+', '', line).strip()
         if cleaned == keyword or keyword in cleaned:
             return idx
     return -1
@@ -337,22 +366,6 @@ def detect_protocol_from_lines(files_data):
             match = re.search(r'\[(.*?)\]', line)
             if match and 'BAT' in match.group(1).upper():
                 return 'DH2'
-        if 'BAT-' in line.upper() or 'BAT1' in line.upper():
-            return 'DH2'
-    return 'DH1'
-
-
-def detect_protocol_from_file(folder, station_name, func):
-    files_data = func.get_text_data(folder, station_name)
-    if not files_data:
-        return 'DH1'
-    for line in files_data:
-        if '[' in line and ']' in line:
-            match = re.search(r'\[(.*?)\]', line)
-            if match:
-                bracket_content = match.group(1).upper()
-                if 'BAT' in bracket_content:
-                    return 'DH2'
         if 'BAT-' in line.upper() or 'BAT1' in line.upper():
             return 'DH2'
     return 'DH1'
@@ -454,6 +467,14 @@ def parse_power_data(files_data):
         'UPS&BAT_Info': ups_section_idx if ups_section_idx != len(files_data) else -1,
     }
 
+    # 分区缺失会让对应点位静默变成 0，这里必须提示出来，不能让它当成“正常”。
+    for section_name, idx in (('PMS_INPUT_ANALOG', input_analog_idx),
+                              ('PMS_SWITCH_STATE', state_idx),
+                              ('PMS_ALARM', alarm_idx)):
+        if idx == -1:
+            _warn_once(f'section|{section_name}',
+                       f"警告：点表中未找到分区 [{section_name}]，该分区点位将按 0 个生成，请核对点表标题")
+
     def extract_points(start_idx, end_idx):
         if start_idx == -1 or end_idx == -1 or start_idx >= end_idx:
             return []
@@ -484,8 +505,7 @@ def parse_power_data(files_data):
     output_end_idx = module_info_idx if module_info_idx != -1 else len(power_data)
     result['output_analog'] = extract_points(output_analog_idx, output_end_idx)
 
-    module_data = power_data[module_info_idx + 1:ups_section_idx] \
-        if module_info_idx != -1 else []
+    module_data = power_data[module_info_idx + 1:] if module_info_idx != -1 else []
     type_count, modules = parse_modules(module_data)
     result['modules'] = modules
     result['module_type_count'] = type_count
@@ -493,46 +513,56 @@ def parse_power_data(files_data):
     return result
 
 
-def parse_ups_bat_data(files):
-    module_starts = []
-    for i, line in enumerate(files):
-        if '[' in line and ']' in line:
-            upper_line = line.upper()
-            if 'UPS' in upper_line and 'BAT' not in upper_line:
-                module_starts.append((i, 'ups'))
-            elif 'BAT' in upper_line:
-                module_starts.append((i, 'bat'))
+def collect_ups_bat_modules(files):
+    """UPS/BAT 设备的唯一识别入口（界面展示与报文生成共用）。
 
-    ups_modules, bat_modules = [], []
+    原实现有两套规则：展示侧把任何含 BAT 的方括号行都当设备（[UPS&BAT_Info]
+    分区标题因此变成一个假 BAT 设备），生成侧用 'BAT1' 子串找起点（BAT10/BAT11
+    也会命中）。两边键对不上时，勾选会静默变成 0，所以这里必须只用一套。
+    """
+    section_idx = find_section_index(files, 'UPS&BAT_Info')
+    section = files[section_idx + 1:] if section_idx != -1 else list(files or [])
 
-    for idx, (start_idx, kind) in enumerate(module_starts):
-        end_idx = module_starts[idx + 1][0] if idx + 1 < len(module_starts) else len(files)
-        module_data = files[start_idx:end_idx]
-
-        analog_idx = find_title_index(module_data, '模拟量')
-        alarm_idx = find_title_index(module_data, '告警量')
-
-        if analog_idx == -1 or alarm_idx == -1:
+    starts = []
+    for i, line in enumerate(section):
+        if '[' not in line or ']' not in line:
             continue
+        content = line.split('[')[1].split(']')[0].strip()
+        upper = content.upper()
+        if not content or upper == 'UPS&BAT_INFO':
+            continue
+        if 'BAT' in upper:
+            starts.append((i, 'bat', content))
+        elif 'UPS' in upper:
+            starts.append((i, 'ups', content))
 
-        first_line = module_data[0]
-        if '[' in first_line:
-            name = first_line.split('[')[1].split(']')[0]
-        else:
-            name = f"Module{idx + 1}"
+    modules = []
+    for idx, (start, kind, name) in enumerate(starts):
+        end = starts[idx + 1][0] if idx + 1 < len(starts) else len(section)
+        block = section[start:end]
+        analog_idx = find_title_index(block, '模拟量')
+        alarm_idx = find_title_index(block, '告警量')
+        if analog_idx == -1 or alarm_idx == -1:
+            _warn_once(f'upsbat|{kind}|{name}',
+                       f"警告：{kind.upper()} 设备 [{name}] 未找到“模拟量/告警量”标题，已跳过")
+            continue
+        analog_names = [clean_point_name(l) for l in block[analog_idx + 1:alarm_idx]]
+        alarm_names = [clean_point_name(l) for l in block[alarm_idx + 1:]]
+        modules.append({
+            'kind': kind,
+            'name': name,
+            'analog': [n for n in analog_names if n and n != '未命名点位'],
+            'alarm': [n for n in alarm_names if n and n != '未命名点位'],
+        })
+    return modules
 
-        analog_names = [clean_point_name(l) for l in module_data[analog_idx + 1:alarm_idx]]
-        alarm_names = [clean_point_name(l) for l in module_data[alarm_idx + 1:]]
-        analog_names = [n for n in analog_names if n and n != '未命名点位']
-        alarm_names = [n for n in alarm_names if n and n != '未命名点位']
 
-        mod = {'name': name, 'analog': analog_names, 'alarm': alarm_names}
-        if kind == 'ups':
-            ups_modules.append(mod)
-        else:
-            bat_modules.append(mod)
-
-    return {'ups': ups_modules, 'bat': bat_modules}
+def parse_ups_bat_data(files):
+    result = {'ups': [], 'bat': []}
+    for mod in collect_ups_bat_modules(files):
+        result[mod['kind']].append({
+            'name': mod['name'], 'analog': mod['analog'], 'alarm': mod['alarm']})
+    return result
 
 
 # ============================================================
@@ -591,21 +621,27 @@ def collect_all_alarms(power_result, ups_bat_result):
 # ============================================================
 # 四、报文生成（支持勾选控制数据内容）
 # ============================================================
+def _stable_rand(seed, key):
+    """同一 seed + 点位键恒定产生同一随机值，保证“预览值 == 发送值”。"""
+    if seed is None:
+        return random
+    return random.Random(f"{seed}|{key}")
+
+
 def get_analog_value_int(analog_name, zero_analog=False):
     if zero_analog:
         return 0
-    min_val = 0
-    max_val = 500
-    return random.randint(min_val * 100, max_val * 100)
+    return random.randint(0, 500 * 100)
 
 
 def get_analog_code(analog_data, is_use_analog, func, data_type=1, ex_info='',
                     zero_analog=False, checked_keys=None, source_label='',
-                    point_prefix=''):
+                    point_prefix='', value_seed=None):
     """
-    checked_keys=None  → 原行为（全部随机值；zero_analog=True 时全 0）
-    checked_keys=set   → 勾选的点生成随机值，未勾选的置 0
-    zero_analog=True 优先级最高，直接全 0
+    checked_keys=None  → 全量随机（原行为）
+    checked_keys=set   → 勾选的点赋随机值，未勾选的置 0
+    zero_analog=True   → 优先级最高，全部置 0
+    value_seed 给定 时，同一 key 每次生成同一个值，避免勾选一个点就让整表数值变化。
     """
     count = len(analog_data)
     count_hex = func.int_to_hex(count, 4)
@@ -619,21 +655,14 @@ def get_analog_code(analog_data, is_use_analog, func, data_type=1, ex_info='',
 
         if zero_analog:
             val_int = 0
-        elif checked_keys is None:
-            # 原行为：全随机
+        elif checked_keys is None or key in checked_keys:
+            rnd = _stable_rand(value_seed, key)
             if '电压' in name:
-                val_int = get_analog_value_int(name, False)
+                val_int = rnd.randint(0, 500 * 100)
             else:
-                val_int = random.randint(0, 4000)
+                val_int = rnd.randint(0, 4000)
         else:
-            # 勾选控制：勾选生成值，未勾选置0
-            if key in checked_keys:
-                if '电压' in name:
-                    val_int = get_analog_value_int(name, False)
-                else:
-                    val_int = random.randint(0, 4000)
-            else:
-                val_int = 0
+            val_int = 0
 
         value_str += func.int_to_hex(val_int, 4) + ' '
         if i != 0 and (i + 1) % 10 == 0:
@@ -643,13 +672,13 @@ def get_analog_code(analog_data, is_use_analog, func, data_type=1, ex_info='',
     return code.replace(' ', '').strip('\n')
 
 
-def get_state_code(state_data, is_use_state, func, ex_info=''):
+def get_state_code(state_data, is_use_state, func, ex_info='', value_seed=None):
     count = len(state_data)
     count_hex = func.int_to_hex(count, 4)
     value_str = ''
     for i in range(count):
-        idx = random.randint(0, 1)
-        value_str += f'0{idx} '
+        rnd = _stable_rand(value_seed, f"状态|{state_data[i]}|{i}")
+        value_str += f'0{rnd.randint(0, 1)} '
     code = f'{count_hex} #开关状态量个数 {count}个#\n{value_str}'
     return code.replace(' ', '').strip('\n')
 
@@ -692,83 +721,34 @@ def get_alarm_code(alarm_data, is_use_alarm, is_alarm, func, data_type=1,
     return code.replace(' ', '').strip('\n')
 
 
-def get_module_code(module_data, name_code_map, is_use_analog, is_use_state,
-                    is_use_alarm, is_alarm, func, protocol='DH2', zero_analog=False,
-                    analog_checked_keys=None, alarm_checked_keys=None):
-    type_count = 0
-    module_data_dict = {}
-    module_names = []
-    current_name = ''
-    current_count = 0
-    flags = {'analog': False, 'state': False, 'alarm': False}
-
-    for line in module_data:
-        line_strip = line.strip()
-
-        if 'PWR_MODULE_TYPE_NUM' in line_strip.replace(' ', '').upper():
-            try:
-                type_count = int(line_strip.split('=')[1].strip())
-            except Exception:
-                type_count = 0
-            continue
-
-        if '[' in line_strip and ']' in line_strip and '模块个数' in line_strip:
-            try:
-                name = line_strip.split('[')[1].split(']')[0]
-                m_count = int(line_strip.split('=')[1])
-                code = name_code_map.get(name.upper(), '00')
-                current_name = name
-                current_count = m_count
-                module_names.append(name)
-                module_data_dict[name] = {
-                    'count': m_count, 'code': code,
-                    'analog': [], 'state': [], 'alarm': []
-                }
-                flags = {'analog': False, 'state': False, 'alarm': False}
-            except Exception:
-                pass
-            continue
-
-        if 'Module_Analog' in line_strip:
-            flags = {'analog': True, 'state': False, 'alarm': False}
-            continue
-        if 'Module_State' in line_strip:
-            flags = {'analog': False, 'state': True, 'alarm': False}
-            continue
-        if 'Module_Alarm' in line_strip:
-            flags = {'analog': False, 'state': False, 'alarm': True}
-            continue
-
-        if current_name and current_name in module_data_dict:
-            point_name = clean_point_name(line_strip)
-            if not point_name or point_name == '未命名点位':
-                continue
-            if flags['analog']:
-                module_data_dict[current_name]['analog'].append(point_name)
-            if flags['state']:
-                module_data_dict[current_name]['state'].append(point_name)
-            if flags['alarm']:
-                module_data_dict[current_name]['alarm'].append(point_name)
-
+def get_module_code(modules, module_type_count, name_code_map, is_use_analog,
+                    is_use_state, is_use_alarm, is_alarm, func, protocol='DH2',
+                    zero_analog=False, analog_checked_keys=None,
+                    alarm_checked_keys=None, value_seed=None):
+    """modules 直接使用 parse_power_data() 的解析结果，避免第二套解析规则与展示不一致。"""
+    type_count = module_type_count
     all_code = f'{func.int_to_hex(type_count)} #模块类型总数{type_count}#'
-    for idx, name in enumerate(module_names, 1):
-        info = module_data_dict[name]
-        count = info['count']
-        m_code = info['code']
+
+    for idx, info in enumerate(modules, 1):
+        name = info['name']
+        count = int(info.get('count') or 1)
+        m_code = name_code_map.get(name.upper())
+        if m_code is None:
+            _warn_once(f'module_code|{name.upper()}',
+                       f"警告：模块类型 {name} 不在类型码映射表中，已按 00 生成，请补充 module_name_code")
+            m_code = '00'
+
         value_code = ''
         for i in range(count):
-            if count > 1:
-                inst_name = f"{name}-{i + 1}"
-            else:
-                inst_name = name
+            inst_name = f"{name}-{i + 1}" if count > 1 else name
             src = f"模块-{inst_name}"
             idx_hex = func.int_to_hex(i + 1)
 
             a_code = get_analog_code(
                 info['analog'], is_use_analog, func, 3, '', zero_analog,
                 checked_keys=analog_checked_keys,
-                source_label=src, point_prefix=inst_name)
-            s_code = get_state_code(info['state'], is_use_state, func)
+                source_label=src, point_prefix=inst_name, value_seed=value_seed)
+            s_code = get_state_code(info['state'], is_use_state, func, value_seed=value_seed)
             al_code = get_alarm_code(
                 info['alarm'], is_use_alarm, is_alarm, func, 2, '', protocol,
                 checked_keys=alarm_checked_keys,
@@ -784,91 +764,51 @@ def get_module_code(module_data, name_code_map, is_use_analog, is_use_state,
     return all_code
 
 
+MODULE_NAME_CODE = {
+    'TH1': '00', 'TC1': '01', 'TE1': '04', 'TE2': '05', 'TE3': '07',
+    'DHXDD1': '08', 'DHXDD2': '09', 'DHXDE': '0A', 'DHXDF2': '0C',
+    'DHXDF3': '0D', 'DHXDH4': '15', 'TU1': '16', 'SC1': '20', 'SD1': '21',
+    'SD2': '22', 'SD3': '23', 'SE1': '24', 'SE2': '25', 'SE3': '26',
+    'SE4': '27', 'SE5': '28', 'SH1': '29', 'SF1': '2a', 'SF2': '2b',
+    'SF3': '2c', 'SC2': '2d', 'SW1': '2e', 'SD4': '2f', 'SD5': '30',
+    'SE6': '31', 'SD7': '32', 'SC3': '33', 'HD11010(20)': '34', 'TH5': '0F'
+}
+
+
 def get_powerdh_code(file_path, file_name, is_use_analog, is_use_state,
                      is_use_alarm, is_alarm, func, station_index=1, sn=1,
                      protocol='DH2', zero_analog=False,
-                     analog_checked_keys=None, alarm_checked_keys=None):
-    module_name_code = {
-        'TH1': '00', 'TC1': '01', 'TE1': '04', 'TE2': '05', 'TE3': '07',
-        'DHXDD1': '08', 'DHXDD2': '09', 'DHXDE': '0A', 'DHXDF2': '0C',
-        'DHXDF3': '0D', 'DHXDH4': '15', 'TU1': '16', 'SC1': '20', 'SD1': '21',
-        'SD2': '22', 'SD3': '23', 'SE1': '24', 'SE2': '25', 'SE3': '26',
-        'SE4': '27', 'SE5': '28', 'SH1': '29', 'SF1': '2a', 'SF2': '2b',
-        'SF3': '2c', 'SC2': '2d', 'SW1': '2e', 'SD4': '2f', 'SD5': '30',
-        'SE6': '31', 'SD7': '32', 'SC3': '33', 'HD11010(20)': '34', 'TH5': '0F'
-    }
+                     analog_checked_keys=None, alarm_checked_keys=None,
+                     files_data=None, value_seed=None):
+    """生成电源屏报文（Message Type 0x30）。
 
-    files_data = func.get_text_data(file_path, file_name)
-    if not files_data:
-        return 'AA (0000) {30 [00000000] 01 00000001 0000 0000 0000 0000 00 55 00000000}'
+    files_data 由调用方传入已解析好的行时不再重复读盘，保证界面展示与报文完全同源。
+    """
+    lines = files_data if files_data is not None else func.get_text_data(file_path, file_name)
+    if not lines:
+        raise ValueError(f'点表无有效数据，无法生成电源屏报文：{file_path}/{file_name}')
 
-    ups_section_idx = find_section_index(files_data, 'UPS&BAT_Info')
-    if ups_section_idx == -1:
-        ups_section_idx = len(files_data)
-    power_data = files_data[:ups_section_idx]
-
-    input_analog_idx = find_section_index(power_data, 'PMS_INPUT_ANALOG')
-    state_idx = find_section_index(power_data, 'PMS_SWITCH_STATE')
-
-    idx_input_alarm = find_section_index(power_data, 'PMS_INPUT_ALARM')
-    idx_alarm = find_section_index(power_data, 'PMS_ALARM')
-    if idx_input_alarm != -1 and idx_alarm != -1:
-        alarm_idx = min(idx_input_alarm, idx_alarm)
-    else:
-        alarm_idx = idx_input_alarm if idx_input_alarm != -1 else idx_alarm
-
-    out_term_idx = find_section_index(power_data, 'PMS_输出端子表')
-    output_analog_idx = find_section_index(power_data, 'PMS_OUTPUT_ANALOG')
-    module_info_idx = find_section_index(power_data, 'PMS_Module_Info')
-
-    def extract_points(start_idx, end_idx):
-        if start_idx == -1 or end_idx == -1 or start_idx >= end_idx:
-            return []
-        points = []
-        skip_titles = [
-            'PMS_INPUT_ANALOG', 'PMS_SWITCH_STATE', 'PMS_ALARM', 'PMS_INPUT_ALARM',
-            'PMS_OUTPUT_ANALOG', 'PMS_MODULE_INFO', 'PMS_输出端子表', 'UPS&BAT_INFO'
-        ]
-        for line in power_data[start_idx + 1:end_idx]:
-            raw_line = line.strip()
-            if raw_line.startswith('-----') and any(
-                    kw.upper() in raw_line.upper() for kw in skip_titles):
-                continue
-            name = clean_point_name(line)
-            if not name or name == '未命名点位':
-                continue
-            points.append(name)
-        return points
-
-    input_analog = extract_points(input_analog_idx, state_idx)
-    state_data = extract_points(state_idx, alarm_idx)
-    alarm_end_idx = out_term_idx if out_term_idx != -1 else output_analog_idx
-    if alarm_end_idx == -1:
-        alarm_end_idx = len(power_data)
-    alarm_data = extract_points(alarm_idx, alarm_end_idx)
-    output_end_idx = module_info_idx if module_info_idx != -1 else len(power_data)
-    output_analog = extract_points(output_analog_idx, output_end_idx)
-    module_data = power_data[module_info_idx + 1:ups_section_idx] if module_info_idx != -1 else []
+    parsed = parse_power_data(lines)
 
     input_code = get_analog_code(
-        input_analog, is_use_analog, func, 1, zero_analog=zero_analog,
+        parsed['input_analog'], is_use_analog, func, 1, zero_analog=zero_analog,
         checked_keys=analog_checked_keys,
-        source_label='电源屏-输入模拟量', point_prefix='')
-    state_code = get_state_code(state_data, is_use_state, func)
+        source_label='电源屏-输入模拟量', point_prefix='', value_seed=value_seed)
+    state_code = get_state_code(parsed['state'], is_use_state, func, value_seed=value_seed)
     alarm_code = get_alarm_code(
-        alarm_data, is_use_alarm, is_alarm, func, 1, '', protocol,
+        parsed['alarm'], is_use_alarm, is_alarm, func, 1, '', protocol,
         checked_keys=alarm_checked_keys,
         source_label='电源屏-输入告警', point_prefix='')
     output_code = get_analog_code(
-        output_analog, is_use_analog, func, 2, zero_analog=zero_analog,
+        parsed['output_analog'], is_use_analog, func, 2, zero_analog=zero_analog,
         checked_keys=analog_checked_keys,
-        source_label='电源屏-输出模拟量', point_prefix='')
+        source_label='电源屏-输出模拟量', point_prefix='', value_seed=value_seed)
     module_code = get_module_code(
-        module_data, module_name_code, is_use_analog,
-        is_use_state, is_use_alarm, is_alarm, func,
+        parsed['modules'], parsed['module_type_count'], MODULE_NAME_CODE,
+        is_use_analog, is_use_state, is_use_alarm, is_alarm, func,
         protocol, zero_analog,
         analog_checked_keys=analog_checked_keys,
-        alarm_checked_keys=alarm_checked_keys)
+        alarm_checked_keys=alarm_checked_keys, value_seed=value_seed)
 
     return f'''
         aa #帧开始标志#
@@ -887,81 +827,23 @@ def get_powerdh_code(file_path, file_name, is_use_analog, is_use_state,
     '''
 
 
-def _build_dh2_ups_bat_data(files, is_alarm, is_use_alarm, is_use_analog, func,
+def _build_dh2_ups_bat_data(modules, is_alarm, is_use_alarm, is_use_analog, func,
                             zero_analog=False,
-                            analog_checked_keys=None, alarm_checked_keys=None):
-    ups_all_data, ups_module_name, ups_module_index = [], [], []
-    bat_all_data, bat_module_name, bat_module_index = [], [], []
+                            analog_checked_keys=None, alarm_checked_keys=None,
+                            value_seed=None):
+    """按 collect_ups_bat_modules() 的结果生成 UPS/BAT 模块数据块。"""
 
-    ups_start_name = ''
-    bat_start_name = ''
-    for data in files:
-        if '[' not in data or ']' not in data:
-            continue
-        if is_in_data(data, ['ups1', 'ups-1', '1[UPS_UL33_Modbus]']):
-            ups_start_name = data
-        if is_in_data(data, ['BAT-1', 'BAT1']):
-            bat_start_name = data
-
-    if not ups_start_name:
-        return 0, 0, '', ''
-
-    ups_index = files.index(ups_start_name)
-    bat_start_index = files.index(bat_start_name) if bat_start_name else len(files)
-
-    for i in range(ups_index, bat_start_index):
-        data = files[i]
-        ups_all_data.append(data)
-        if '[' in data and ']' in data and 'ups' in data.lower():
-            ups_module_name.append(data)
-            ups_module_index.append(len(ups_all_data) - 1)
-
-    if bat_start_index < len(files):
-        for i in range(bat_start_index, len(files)):
-            data = files[i]
-            bat_all_data.append(data)
-            if '[' in data and ']' in data and 'bat' in data.lower():
-                bat_module_name.append(data)
-                bat_module_index.append(len(bat_all_data) - 1)
-
-    def find_title_idx(module_data, keyword):
-        for idx, line in enumerate(module_data):
-            cleaned = re.sub(r'[-]+', '', line).strip()
-            if cleaned == keyword or keyword in cleaned:
-                return idx
-        return -1
-
-    def build_module_code(all_data, mod_index, mod_name, kind_prefix):
+    def build(kind, kind_prefix):
         code = ''
-        actual_count = 0
-        for i in range(len(mod_name)):
-            end_idx = mod_index[i + 1] if i < len(mod_name) - 1 else len(all_data)
-            single = all_data[mod_index[i]:end_idx]
-            a_idx = find_title_idx(single, '模拟量')
-            al_idx = find_title_idx(single, '告警量')
-            if a_idx == -1 or al_idx == -1:
-                continue
-
-            # 提取设备名
-            first = mod_name[i]
-            if '[' in first and ']' in first:
-                dev_name = first.split('[')[1].split(']')[0]
-            else:
-                dev_name = f"Dev{actual_count + 1}"
-            src = f"{kind_prefix}-{dev_name}"
-
-            # 提取点位名称
-            analog_names = [clean_point_name(l)
-                            for l in single[a_idx + 1:al_idx]]
-            analog_names = [n for n in analog_names if n and n != '未命名点位']
-            alarm_names = [clean_point_name(l)
-                           for l in single[al_idx + 1:]]
-            alarm_names = [n for n in alarm_names if n and n != '未命名点位']
-
+        count = 0
+        for mod in [m for m in modules if m['kind'] == kind]:
+            src = f"{kind_prefix}-{mod['name']}"
+            analog_names = mod['analog']
+            alarm_names = mod['alarm']
             analog_num = len(analog_names)
             alarm_num = len(alarm_names)
 
-            module_no = func.int_to_hex(actual_count + 1)
+            module_no = func.int_to_hex(count + 1)
             single_code = f'\n            {module_no} \n            '
             single_code += f'{func.int_to_hex(analog_num, 4)} \n            '
 
@@ -970,118 +852,92 @@ def _build_dh2_ups_bat_data(files, is_alarm, is_use_alarm, is_use_analog, func,
                 key = f"{src}|{name}"
                 if zero_analog:
                     val = 0.0
-                elif analog_checked_keys is None:
-                    val = round(random.uniform(0, 50), 2)
+                elif analog_checked_keys is None or key in analog_checked_keys:
+                    val = round(_stable_rand(value_seed, key).uniform(0, 50), 2)
                 else:
-                    val = round(random.uniform(0, 50), 2) if key in analog_checked_keys else 0.0
+                    val = 0.0
                 single_code += f'{func.str_reverse(func.float_to_hex(val))} '
 
             single_code += f'\n            {func.int_to_hex(alarm_num, 4)} \n            '
 
-            # 告警
+            # 告警：勾选点位按“全局报警/恢复”置位，未勾选保持正常（与电源屏一致）
             byte_num = math.ceil(alarm_num / 8) if alarm_num > 0 else 0
             if alarm_checked_keys is None:
-                for _ in range(byte_num):
-                    single_code += f'{"FF" if is_alarm else "00"} '
+                single_code += ''.join('FF ' if is_alarm else '00 ' for _ in range(byte_num))
             else:
                 packed = bytearray(byte_num)
                 for j, name in enumerate(alarm_names):
-                    key = f"{src}|{name}"
-                    if key in alarm_checked_keys:
+                    if is_alarm and f"{src}|{name}" in alarm_checked_keys:
                         packed[j // 8] |= (1 << (j % 8))
-                for b in packed:
-                    single_code += f'{b:02X} '
+                single_code += ''.join(f'{b:02X} ' for b in packed)
 
             code += single_code
-            actual_count += 1
-        return actual_count, code
+            count += 1
+        return count, code
 
-    ups_count, ups_code = build_module_code(
-        ups_all_data, ups_module_index, ups_module_name, 'UPS')
-    bat_count, bat_code = build_module_code(
-        bat_all_data, bat_module_index, bat_module_name, 'BAT')
+    ups_count, ups_code = build('ups', 'UPS')
+    bat_count, bat_code = build('bat', 'BAT')
 
     return ups_count, bat_count, ups_code, bat_code
 
 
 def get_powerdh_anolog(file_path, file_name, is_alarm, is_use_alarm, is_use_analog,
                        func, station_index=1, sn=1, protocol='DH2', zero_analog=False,
-                       analog_checked_keys=None, alarm_checked_keys=None):
-    files = func.get_text_data(file_path, file_name)
-    if not files:
-        return 'AA (0000) <33 [00000000] 01 00000001 00 55 00000000>'
+                       analog_checked_keys=None, alarm_checked_keys=None,
+                       files_data=None, value_seed=None):
+    """生成 UPS/BAT 报文（Message Type 0x33）。"""
+    lines = files_data if files_data is not None else func.get_text_data(file_path, file_name)
+    if not lines:
+        raise ValueError(f'点表无有效数据，无法生成 UPS/BAT 报文：{file_path}/{file_name}')
+
+    modules = collect_ups_bat_modules(lines)
 
     if protocol == 'DH1':
-        ups_section_start = find_section_index(files, 'UPS&BAT_Info')
-        if ups_section_start == -1:
-            return f'AA (0000) <33 [00000000] {func.int_to_hex(station_index, 2)} {func.int_to_hex(sn, 8)} 00 55 00000000>'
-
-        ups_section = files[ups_section_start + 1:]
-        ups_start_lines = []
-        for i, line in enumerate(ups_section):
-            if '[' in line and ']' in line and 'UPS' in line.upper():
-                ups_start_lines.append((i, line))
-
-        ups_len = len(ups_start_lines)
+        ups_modules = [m for m in modules if m['kind'] == 'ups']
         ups_code = ''
-        for i in range(ups_len):
-            start_idx, start_line = ups_start_lines[i]
-            end_idx = ups_start_lines[i + 1][0] if i < ups_len - 1 else len(ups_section)
-            single_data = ups_section[start_idx:end_idx]
-            a_idx = find_title_index(single_data, '模拟量')
-            al_idx = find_title_index(single_data, '告警量')
-            if a_idx is not None and al_idx is not None and a_idx != -1 and al_idx != -1:
-                # 设备名
-                if '[' in start_line and ']' in start_line:
-                    dev_name = start_line.split('[')[1].split(']')[0]
+        for i, mod in enumerate(ups_modules):
+            src = f"UPS-{mod['name']}"
+            analog_names = mod['analog']
+            alarm_names = mod['alarm']
+            analog_num = len(analog_names)
+            alarm_num = len(alarm_names)
+
+            code = func.int_to_hex(analog_num, 4) + '\n'
+            for name in analog_names:
+                key = f"{src}|{name}"
+                if zero_analog:
+                    val = 0.0
+                elif analog_checked_keys is None or key in analog_checked_keys:
+                    val = round(_stable_rand(value_seed, key).uniform(0, 50), 2)
                 else:
-                    dev_name = f"UPS{i + 1}"
-                src = f"UPS-{dev_name}"
+                    val = 0.0
+                code += func.str_reverse(func.float_to_hex(val)) + ' '
+            code += '\n' + func.int_to_hex(alarm_num, 4) + '\n'
 
-                analog_names = [clean_point_name(l)
-                                for l in single_data[a_idx + 1:al_idx]]
-                analog_names = [n for n in analog_names if n and n != '未命名点位']
-                alarm_names = [clean_point_name(l)
-                               for l in single_data[al_idx + 1:]]
-                alarm_names = [n for n in alarm_names if n and n != '未命名点位']
+            byte_num = math.ceil(alarm_num / 8) if alarm_num > 0 else 0
+            if alarm_checked_keys is None:
+                code += ''.join('FF ' if is_alarm else '00 ' for _ in range(byte_num))
+            else:
+                packed = bytearray(byte_num)
+                for j, name in enumerate(alarm_names):
+                    if is_alarm and f"{src}|{name}" in alarm_checked_keys:
+                        packed[j // 8] |= (1 << (j % 8))
+                code += ''.join(f'{b:02X} ' for b in packed)
 
-                analog_num = len(analog_names)
-                alarm_num = len(alarm_names)
+            ups_code += f'{func.int_to_hex(i + 1, 2)} #UPS{i + 1}序号#\n{code}\n'
 
-                code = func.int_to_hex(analog_num, 4) + '\n'
-                for name in analog_names:
-                    key = f"{src}|{name}"
-                    if zero_analog:
-                        val = 0.0
-                    elif analog_checked_keys is None:
-                        val = round(random.uniform(0, 50), 2)
-                    else:
-                        val = round(random.uniform(0, 50), 2) if key in analog_checked_keys else 0.0
-                    code += func.str_reverse(func.float_to_hex(val)) + ' '
-                code += '\n' + func.int_to_hex(alarm_num, 4) + '\n'
-
-                byte_num = math.ceil(alarm_num / 8) if alarm_num > 0 else 0
-                if alarm_checked_keys is None:
-                    for _ in range(byte_num):
-                        code += 'FF ' if is_alarm else '00 '
-                else:
-                    packed = bytearray(byte_num)
-                    for j, name in enumerate(alarm_names):
-                        key = f"{src}|{name}"
-                        if key in alarm_checked_keys:
-                            packed[j // 8] |= (1 << (j % 8))
-                    for b in packed:
-                        code += f'{b:02X} '
-
-                ups_code += f'{func.int_to_hex(i + 1, 2)} #UPS{i + 1}序号#\n{code}\n'
-        return f'''AA (0000) <33 [00000000] {func.int_to_hex(station_index, 2)} {func.int_to_hex(sn, 8)} {func.int_to_hex(ups_len, 2)} {ups_code} 55 00000000>'''
+        return (f'AA (0000) <33 [00000000] {func.int_to_hex(station_index, 2)} '
+                f'{func.int_to_hex(sn, 8)} {func.int_to_hex(len(ups_modules), 2)} '
+                f'{ups_code} 55 00000000>')
 
     ups_count, bat_count, ups_code, bat_code = _build_dh2_ups_bat_data(
-        files, is_alarm, is_use_alarm, is_use_analog, func, zero_analog,
+        modules, is_alarm, is_use_alarm, is_use_analog, func, zero_analog,
         analog_checked_keys=analog_checked_keys,
-        alarm_checked_keys=alarm_checked_keys
-    )
-    return f'''AA (01 C2) <33 [5C B4 79 D7] {func.int_to_hex(station_index, 2)} {func.int_to_hex(sn, 8)} {func.int_to_hex(ups_count, 2)} {func.int_to_hex(bat_count, 2)} {ups_code} {bat_code} 55 00000000>'''
+        alarm_checked_keys=alarm_checked_keys, value_seed=value_seed)
+
+    return (f'AA (01 C2) <33 [5C B4 79 D7] {func.int_to_hex(station_index, 2)} '
+            f'{func.int_to_hex(sn, 8)} {func.int_to_hex(ups_count, 2)} '
+            f'{func.int_to_hex(bat_count, 2)} {ups_code} {bat_code} 55 00000000>')
 
 
 # ============================================================
@@ -1100,7 +956,6 @@ class PointTableApp:
         self.selected_files = []
         self.file_contexts = []
         self.site_info_list = []
-        self.site_by_name = {}
         self.selected_site = None
         self.db_host = tk.StringVar(value="192.168.1.238")
         self.db_port = tk.IntVar(value=3306)
@@ -1111,18 +966,23 @@ class PointTableApp:
         self.random_percent = tk.StringVar(value="30")
         self.time_offset = tk.StringVar(value="0")
         self.target_port = tk.IntVar(value=10030)
+        self.source_port = tk.IntVar(value=10000)
         self.source_ip = tk.StringVar(value="")
         self.send_interval = tk.DoubleVar(value=1.0)
         self._send_running = False
         self._send_thread = None
         self._send_stop = threading.Event()
         self._last_sent = []
-        self._sent_point_names = {'analog': [], 'alarm': []}
+        # 报文里的模拟量/告警取值种子：固定种子保证“预览值 == 发送值”，
+        # 只有点击“重新生成报文”或重新解析时才换一批。
+        self._value_seed = random.randrange(1, 1 << 30)
+        self._sn_counter = 0
         self.protocol = tk.StringVar(value="DH1")
         self.zero_analog = tk.BooleanVar(value=False)
         self.is_alarm = tk.BooleanVar(value=True)
 
         self.log_queue = queue.Queue()
+        self.send_log_queue = queue.Queue()
         self.after_id = None
         self.original_stdout = sys.stdout
 
@@ -1198,6 +1058,16 @@ class PointTableApp:
                     self.log_text.delete('1.0', f'{line_count - 500}.0')
         except Exception:
             pass
+        # 发送线程的日志统一走队列，绝不在子线程里直接操作 Tk 控件
+        try:
+            while True:
+                try:
+                    msg = self.send_log_queue.get_nowait()
+                except queue.Empty:
+                    break
+                self._append_send_log(msg)
+        except Exception:
+            pass
         if not self.root.winfo_exists():
             return
         self.after_id = self.root.after(100, self._process_log_queue)
@@ -1261,8 +1131,8 @@ class PointTableApp:
                         variable=self.is_alarm, value=True).pack(side=LEFT, padx=2)
         ttk.Radiobutton(alarm_row, text="恢复",
                         variable=self.is_alarm, value=False).pack(side=LEFT, padx=2)
-        ttk.Label(inner_opt, text="(无勾选时按此全局设置生成)",
-                  foreground="#888").pack(anchor=W, pady=2)
+        ttk.Label(inner_opt, text="(勾选的点按此设置置位；某类完全无勾选时，该类按此设置全量生成)",
+                  foreground="#888", wraplength=290, justify=LEFT).pack(anchor=W, pady=2)
 
         proto_row = ttk.Frame(inner_opt)
         proto_row.pack(fill=X, pady=2)
@@ -1472,7 +1342,22 @@ class PointTableApp:
             _update_count()
             self._schedule_regen()
 
-        search_var.trace_add('write', _filter)
+        # 搜索框每次按键都会重建整棵表，几千个点位时明显卡顿，这里做 150ms 防抖
+        pending = {'id': None}
+
+        def _run_filter():
+            pending['id'] = None
+            _filter()
+
+        def _filter_later(*_):
+            if pending['id'] is not None:
+                try:
+                    tree.after_cancel(pending['id'])
+                except Exception:
+                    pass
+            pending['id'] = tree.after(150, _run_filter)
+
+        search_var.trace_add('write', _filter_later)
         tree.bind('<Button-1>', _on_click)
         tree._filter = _filter
         tree._select_all = _select_all
@@ -1486,7 +1371,7 @@ class PointTableApp:
         toolbar = ttk.Frame(frame)
         toolbar.pack(fill=X, pady=(0, 5))
         ttk.Button(toolbar, text="重新生成报文",
-                   command=self._regen_message).pack(side=LEFT, padx=5)
+                   command=lambda: self._regen_message(reseed=True)).pack(side=LEFT, padx=5)
         ttk.Label(toolbar,
                   text="报文结构始终全量；勾选仅决定每个点位的数据内容（告警置位/模拟量赋值）",
                   foreground="#666").pack(side=LEFT, padx=10)
@@ -1559,7 +1444,8 @@ class PointTableApp:
             station = (ctx.get('station') if ctx else None) or self._find_site_for_name(os.path.splitext(file_name)[0])
             if station:
                 suffix = f" | IP:{station.get('ip') or '无'} | 站点号:{station.get('station_no')}"
-                if ctx.get('station_match_type') == 'similar':
+                # ctx 可能为 None（文件还没解析），这里必须判空，否则点击“选择文件”会抛 AttributeError
+                if ctx and ctx.get('station_match_type') == 'similar':
                     suffix += ' | 相似匹配'
             else:
                 suffix = ' | 数据库站点：未匹配'
@@ -1617,6 +1503,7 @@ class PointTableApp:
             self._log("请先选择一个或多个点表文件！")
             return
         self.file_contexts = []
+        self._value_seed = random.randrange(1, 1 << 30)
         overview_parts = []
         for path in paths:
             station_name = os.path.splitext(os.path.basename(path))[0]
@@ -1635,6 +1522,8 @@ class PointTableApp:
                     'path': path, 'folder': folder, 'station_name': station_name,
                     'file_name': os.path.basename(path), 'protocol': protocol,
                     'power': power_result, 'ups': ups_bat_result,
+                    # 报文生成直接复用这里解析好的行，避免再次读盘导致“界面与报文不同源”
+                    'lines': files_data,
                     'analogs': analog_items, 'alarms': alarm_items,
                     'analog_checked_ids': set(), 'alarm_checked_ids': set(),
                     'station': None,
@@ -1670,11 +1559,7 @@ class PointTableApp:
 
     def _display_file_context(self, ctx):
         """仅展示当前选中文件的解析数据，绝不将多个文件汇总到同一界面。"""
-        if getattr(self, '_displayed_context', None) is ctx:
-            # 同一文件重复选择也刷新一次，保持界面状态一致。
-            pass
-        else:
-            self._save_current_file_checks()
+        self._save_current_file_checks()
         self._displayed_context = ctx
         self.protocol.set(ctx['protocol'])
         self._update_overview(ctx['power'], ctx['ups'], ctx['protocol'])
@@ -1719,8 +1604,10 @@ class PointTableApp:
         lines.append("【勾选关注点（决定报文数据内容）】")
         lines.append(f"  已勾选模拟量: {n_an} / {len(all_analogs)}  (勾选=有值, 未勾选=0)")
         lines.append(f"  已勾选告警:   {n_al} / {len(all_alarms)}  (勾选=报警, 未勾选=正常)")
-        if n_an == 0 and n_al == 0:
-            lines.append("  → 无勾选，按左侧【全局报警】设置全量生成")
+        if n_an == 0:
+            lines.append("  → 模拟量无勾选：按全量随机生成")
+        if n_al == 0:
+            lines.append("  → 告警无勾选：按左侧【全局报警/恢复】全量生成")
         lines.append("")
 
         lines.append("【UPS/BAT 统计】")
@@ -1829,24 +1716,6 @@ class PointTableApp:
                 for j, pt in enumerate(mod['alarm'], 1):
                     tree.insert(al_node, "end", text=f"{j:>3}.  {pt}", tags=('point',))
 
-    def _update_all_analog_tree(self, power_result, ups_bat_result):
-        tree = self.all_analog_tree
-        items = collect_all_analogs(power_result, ups_bat_result)
-        tree._all_items = items
-        tree._checked_ids.clear()
-        tree._filter()
-        self.notebook.tab(self.tab_all_analog,
-                          text=f"全部模拟量 ({len(items)})")
-
-    def _update_all_alarm_tree(self, power_result, ups_bat_result):
-        tree = self.all_alarm_tree
-        items = collect_all_alarms(power_result, ups_bat_result)
-        tree._all_items = items
-        tree._checked_ids.clear()
-        tree._filter()
-        self.notebook.tab(self.tab_all_alarm,
-                          text=f"全部告警量 ({len(items)})")
-
     # -------------------- 报文生成 --------------------
     def _build_checked_keys(self, station_name=None):
         analog_keys, alarm_keys = set(), set()
@@ -1901,44 +1770,58 @@ class PointTableApp:
         if self._last_context:
             self._regen_message()
 
-    def _regen_message(self):
+    @staticmethod
+    def _normalize_checked(analog_keys, alarm_keys):
+        """模拟量与告警互不牵连：某类完全没有勾选时，该类退回全量原行为。"""
+        return (analog_keys or None), (alarm_keys or None)
+
+    def _regen_message(self, reseed=False):
         contexts = getattr(self, 'file_contexts', [])
         ctx = getattr(self, '_displayed_context', None)
         if not contexts or not ctx:
             self.message_text.delete(1.0, tk.END)
             self.message_text.insert(tk.END, "请先点击“解析并展示”，然后在左侧点击要查看的文件。")
             return
+        if reseed:
+            # 只有明确要求“重新生成”时才换一批随机值，其余情况保持稳定，便于核对
+            self._value_seed = random.randrange(1, 1 << 30)
         self._save_current_file_checks()
         station_name = ctx['station_name']
         analog_keys, alarm_keys = self._build_checked_keys(station_name)
-        # 预览只显示当前文件；未勾选时保持原程序的全量默认行为。
-        any_checked = bool(analog_keys or alarm_keys)
-        analog_arg = analog_keys if any_checked else None
-        alarm_arg = alarm_keys if any_checked else None
+        analog_arg, alarm_arg = self._normalize_checked(analog_keys, alarm_keys)
+        try:
+            offset_hours = -int(self.time_offset.get())
+        except Exception:
+            offset_hours = 0
+        common = dict(station_index=1, sn=1, protocol=ctx['protocol'],
+                      zero_analog=self.zero_analog.get(),
+                      analog_checked_keys=analog_arg, alarm_checked_keys=alarm_arg,
+                      files_data=ctx.get('lines'), value_seed=self._value_seed)
         try:
             power_msg = get_powerdh_code(
                 ctx['folder'], station_name, True, True, True,
-                self.is_alarm.get(), self.func, station_index=1, sn=1,
-                protocol=ctx['protocol'], zero_analog=self.zero_analog.get(),
-                analog_checked_keys=analog_arg, alarm_checked_keys=alarm_arg)
-            formatted_power = self.func.deal_data(power_msg, fix_hour=-int(self.time_offset.get()), isformat=True)
+                self.is_alarm.get(), self.func, **common)
+            formatted_power = self.func.deal_data(power_msg, fix_hour=offset_hours, isformat=True)
         except Exception as e:
             formatted_power = f"生成失败: {e}"
         try:
             ups_msg = get_powerdh_anolog(
                 ctx['folder'], station_name, self.is_alarm.get(), True, True,
-                self.func, station_index=1, sn=1, protocol=ctx['protocol'],
-                zero_analog=self.zero_analog.get(), analog_checked_keys=analog_arg,
-                alarm_checked_keys=alarm_arg)
-            formatted_ups = self.func.deal_data(ups_msg, fix_hour=-int(self.time_offset.get()), isformat=True)
+                self.func, **common)
+            formatted_ups = self.func.deal_data(ups_msg, fix_hour=offset_hours, isformat=True)
         except Exception as e:
             formatted_ups = f"生成失败: {e}"
         station = ctx.get('station')
         station_desc = (f"数据库站点：{station['name']} | 站点号：{station['station_no']}"
                         if station else "数据库站点：未匹配（允许预览，禁止发送和校验）")
+        analog_desc = (f"{len(analog_keys)} 个（未勾选的点位为 0）" if analog_arg is not None
+                       else "无勾选（全量随机）")
+        alarm_desc = (f"{len(alarm_keys)} 个（按全局{'报警' if self.is_alarm.get() else '恢复'}置位）"
+                      if alarm_arg is not None
+                      else f"无勾选（按全局{'报警' if self.is_alarm.get() else '恢复'}全量生成）")
         summary = (f"当前文件：{ctx['file_name']} | 协议：{ctx['protocol']}\n{station_desc}\n"
-                   f"当前文件模拟量勾选：{len(analog_keys)}；告警量勾选：{len(alarm_keys)}\n"
-                   "提示：这里只显示当前选中文件的报文预览；预览不会发送。\n\n")
+                   f"模拟量勾选：{analog_desc}；告警勾选：{alarm_desc}\n"
+                   "提示：预览值与发送值一致（同一随机种子）；预览不会发送。\n\n")
         chunk = ("=" * 68 + f"\n站点：{station_name} | 文件：{ctx['file_name']} | 协议：{ctx['protocol']}\n" + "=" * 68 +
                  "\n【电源屏报文 (Message Type 0x30)】\n" + formatted_power +
                  "\n\n【UPS/BAT 报文 (Message Type 0x33)】\n" + formatted_ups + "\n")
@@ -1975,6 +1858,10 @@ class PointTableApp:
         ttk.Entry(r1, textvariable=self.db_host, width=16, state="readonly").pack(side=LEFT, padx=4)
         ttk.Label(r1, text="目标端口").pack(side=LEFT, padx=(8, 0))
         ttk.Entry(r1, textvariable=self.target_port, width=7).pack(side=LEFT, padx=4)
+        ttk.Label(r1, text="源端口").pack(side=LEFT, padx=(8, 0))
+        ttk.Entry(r1, textvariable=self.source_port, width=7).pack(side=LEFT, padx=4)
+        ttk.Label(r1, text="(源 IP 上绑定失败时自动改用随机端口)",
+                  foreground="#888").pack(side=LEFT, padx=(4, 0))
         r2 = ttk.Frame(send); r2.pack(fill=X, pady=3)
         ttk.Label(r2, text="报文时间").pack(side=LEFT)
         ttk.Combobox(r2, textvariable=self.time_offset, values=["-8", "0", "+8"], state="readonly", width=8).pack(side=LEFT, padx=4)
@@ -1984,7 +1871,7 @@ class PointTableApp:
         ttk.Label(r3, text="随机抽取比例").pack(side=LEFT)
         ttk.Combobox(r3, textvariable=self.random_percent, values=["10", "30", "50", "70", "100"], state="readonly", width=8).pack(side=LEFT, padx=4)
         ttk.Button(r3, text="随机抽取模拟和报警", command=self.random_select_points).pack(side=LEFT, padx=8)
-        ttk.Button(r3, text="生成报文预览", command=self._regen_message).pack(side=LEFT, padx=4)
+        ttk.Button(r3, text="生成报文预览", command=lambda: self._regen_message(reseed=True)).pack(side=LEFT, padx=4)
         r4 = ttk.Frame(send); r4.pack(fill=X, pady=5)
         ttk.Button(r4, text="开始发送", command=self.start_send).pack(side=LEFT, padx=4)
         ttk.Button(r4, text="停止发送", command=self.stop_send).pack(side=LEFT, padx=4)
@@ -2033,7 +1920,6 @@ class PointTableApp:
                 no = row.get("STATION_NO")
                 if name and no is not None:
                     self.site_info_list.append({'name': name, 'ip': ip, 'station_no': no, 'target_ip': self.db_host.get().strip()})
-            self.site_by_name = {x['name']: x for x in self.site_info_list}
             self._match_selected_files_to_sites(log_only=False)
             self._refresh_file_list()
             # 保持当前文件选择，并同步选中站点及源 IP。
@@ -2076,9 +1962,23 @@ class PointTableApp:
                     self._send_log(f"警告：文件 {name} {msg}；可解析预览，但禁止发送和校验")
 
     def _send_log(self, msg):
+        """发送日志可能来自子线程：子线程只入队，由主线程刷新控件。"""
+        if threading.current_thread() is threading.main_thread():
+            self._append_send_log(msg)
+        else:
+            if self.send_log_queue.qsize() > 2000:
+                try:
+                    self.send_log_queue.get_nowait()
+                except queue.Empty:
+                    pass
+            self.send_log_queue.put(msg)
+
+    def _append_send_log(self, msg):
         try:
             self.send_result_text.insert(tk.END, f"[{time.strftime('%H:%M:%S')}] {msg}\n")
             self.send_result_text.see(tk.END)
+            if int(self.send_result_text.index('end-1c').split('.')[0]) > 2000:
+                self.send_result_text.delete('1.0', '1000.0')
         except Exception:
             self._log(msg)
 
@@ -2120,62 +2020,92 @@ class PointTableApp:
         self._send_log(f"{mode_desc}随机抽取完成：比例 {int(ratio*100)}%，覆盖站点 {len(targets)} 个，模拟量共 {total_a} 个，告警量共 {total_l} 个。各站点独立抽取；报警/恢复由左侧处理选项统一控制。")
 
     def _selected_contexts_for_send(self):
+        """单站发送必须只发“当前展示的那个文件”，避免同站点号多文件被一起发出。"""
         if self.send_mode.get() == "单站发送":
             if not self.selected_site:
                 raise RuntimeError("请先在左侧“已选择文件 / 站点”列表中选择一个已匹配站点")
-            contexts = [c for c in self.file_contexts if c.get('station') and c['station']['station_no'] == self.selected_site['station_no']]
-            if not contexts:
-                # 文件名与所选站点名称可精确/模糊匹配；不能把未匹配文件用于发送。
-                contexts = [c for c in self.file_contexts if c['station_name'].casefold() == self.selected_site['name'].casefold()]
-            if not contexts:
+            station_no = self.selected_site['station_no']
+            current = getattr(self, '_displayed_context', None)
+            if current and current.get('station') and current['station']['station_no'] == station_no:
+                return [current]
+            by_no = [c for c in self.file_contexts
+                     if c.get('station') and c['station']['station_no'] == station_no]
+            by_name = [c for c in by_no if c['station_name'].casefold() == self.selected_site['name'].casefold()]
+            candidates = by_name or by_no
+            if not candidates:
                 raise RuntimeError("当前选中站点没有匹配的已解析文件，禁止发送")
-            return contexts
+            if len(candidates) > 1:
+                names = '、'.join(sorted(c['file_name'] for c in candidates))
+                raise RuntimeError(f"站点 {self.selected_site['name']} 对应多个已解析文件（{names}），"
+                                   "请在左侧点选要发送的那一个文件后再发送")
+            return candidates
         contexts = [c for c in self.file_contexts if c.get('station')]
         if not contexts:
             raise RuntimeError("没有匹配数据库站点的文件，禁止全站发送")
         return contexts
 
-    def _generate_raw(self, ctx, kind, analog_keys, alarm_keys):
+    def _generate_raw(self, ctx, kind, analog_keys, alarm_keys, cfg, sn=1):
+        """注意：只在发送线程里调用，所有可变配置都来自 cfg 快照，不读 Tk 变量。"""
         station = ctx['station']
         if not station:
             raise RuntimeError(f"文件 {ctx['file_name']} 未匹配站点，禁止发送")
-        kwargs = dict(station_index=station['station_no'], sn=1, protocol=ctx['protocol'],
-                      zero_analog=self.zero_analog.get(), analog_checked_keys=analog_keys,
-                      alarm_checked_keys=alarm_keys)
+        analog_arg, alarm_arg = self._normalize_checked(analog_keys, alarm_keys)
+        kwargs = dict(station_index=station['station_no'], sn=sn, protocol=ctx['protocol'],
+                      zero_analog=cfg['zero_analog'], analog_checked_keys=analog_arg,
+                      alarm_checked_keys=alarm_arg, files_data=ctx.get('lines'),
+                      value_seed=cfg['value_seed'])
         if kind == 'power':
             msg = get_powerdh_code(ctx['folder'], ctx['station_name'], True, True, True,
-                                   self.is_alarm.get(), self.func, **kwargs)
+                                   cfg['is_alarm'], self.func, **kwargs)
         else:
-            msg = get_powerdh_anolog(ctx['folder'], ctx['station_name'], self.is_alarm.get(),
+            msg = get_powerdh_anolog(ctx['folder'], ctx['station_name'], cfg['is_alarm'],
                                      True, True, self.func, **kwargs)
-        offset = int(self.time_offset.get())
         # deal_data 的 fix_hour 采用“当前时间 - fix_hour小时”，传入负值实现明确的加减偏移。
-        raw_hex, stamp = self.func.deal_data(msg, fix_hour=-offset, isformat=False, return_data_type=2)
+        raw_hex, stamp = self.func.deal_data(msg, fix_hour=-cfg['time_offset'],
+                                             isformat=False, return_data_type=2)
         raw_hex = re.sub(r'[^0-9A-Fa-f]', '', raw_hex)
+        if not raw_hex:
+            raise ValueError('生成的报文为空')
         if len(raw_hex) % 2:
-            raw_hex = raw_hex[:-1]
+            # 不能截断一个字符合成，宁可中止这一次发送
+            raise ValueError(f'报文十六进制长度为奇数（{len(raw_hex)}），已中止发送')
         return bytes.fromhex(raw_hex), int(stamp), self.func.data_format(raw_hex)
 
     def start_send(self):
         self._save_current_file_checks()
-        if self._send_running:
-            self._send_log("发送任务已经在运行")
+        if self._send_thread and self._send_thread.is_alive():
+            self._send_log("发送任务已经在运行，请先点击“停止发送”")
             return
         try:
-            contexts = self._selected_contexts_for_send()
             if not self.site_info_list:
                 raise RuntimeError("请先点击“获取数据连接并更新左侧站点”")
-            # 发送前确认所选点位范围；空选择在发送场景下代表没有选中点位，不扩展为全量。
-            self._send_running = True
+            contexts = self._selected_contexts_for_send()
+            # 主线程一次性取值，子线程只读这份快照（子线程读 Tk 变量会偶发崩溃）
+            try:
+                cfg = {
+                    'target_ip': self.db_host.get().strip(),
+                    'target_port': int(self.target_port.get()),
+                    'source_port': int(self.source_port.get()),
+                    'is_alarm': bool(self.is_alarm.get()),
+                    'zero_analog': bool(self.zero_analog.get()),
+                    'time_offset': int(self.time_offset.get()),
+                    'interval': float(self.send_interval.get()),
+                    'value_seed': self._value_seed,
+                }
+            except Exception as e:
+                raise RuntimeError(f"网络/时间参数无效：{e}")
             self._last_sent.clear()
             self._send_stop.clear()
-            self._send_thread = threading.Thread(target=self._send_loop_once_or_repeat, args=(contexts,), daemon=True)
+            self._send_running = True
+            self._send_thread = threading.Thread(
+                target=self._send_loop_once_or_repeat, args=(contexts, cfg), daemon=True)
             self._send_thread.start()
-            self._send_log(f"发送线程已启动，站点数 {len(contexts)}")
+            self._send_log(f"发送线程已启动，站点数 {len(contexts)}，"
+                           f"目标 {cfg['target_ip']}:{cfg['target_port']}")
         except Exception as e:
             self._send_log(str(e))
 
-    def _send_loop_once_or_repeat(self, contexts):
+    def _send_loop_once_or_repeat(self, contexts, cfg):
         try:
             while not self._send_stop.is_set():
                 for ctx in contexts:
@@ -2189,34 +2119,51 @@ class PointTableApp:
                     sock = None
                     try:
                         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                        sock.bind((station['ip'], 10000))
-                        target = (self.db_host.get().strip(), int(self.target_port.get()))
+                        try:
+                            sock.bind((station['ip'], cfg['source_port']))
+                            local_desc = f"{station['ip']}:{cfg['source_port']}"
+                        except OSError as bind_err:
+                            sock.bind(('', 0))
+                            local_desc = f"随机端口:{sock.getsockname()[1]}"
+                            self._send_log(f"源 {station['ip']}:{cfg['source_port']} 绑定失败（{bind_err}），"
+                                           "已改用系统随机端口")
+                        target = (cfg['target_ip'], cfg['target_port'])
                         sent_stamps = []
                         for kind in ('power', 'ups'):
-                            packet, stamp, formatted = self._generate_raw(ctx, kind, analog_keys, alarm_keys)
+                            self._sn_counter = self._sn_counter % 0xFFFFFFFE + 1
+                            packet, stamp, _ = self._generate_raw(
+                                ctx, kind, analog_keys, alarm_keys, cfg, self._sn_counter)
                             sock.sendto(packet, target)
                             sent_stamps.append(stamp)
-                            self._send_log(f"已发送 {ctx['station_name']} {kind} 报文，源 {station['ip']}:10000 -> 目标 {target[0]}:{target[1]}，时间戳 {stamp}，长度 {len(packet)} 字节")
-                        self._last_sent = [x for x in self._last_sent if x['context']['station_name'] != ctx['station_name']] + [{'context': ctx, 'timestamps': sent_stamps, 'analog_keys': set(analog_keys), 'alarm_keys': set(alarm_keys)}]
-                        self._sent_point_names['analog'] = [ctx['analogs'][i][2] for i in ctx.get('analog_checked_ids', set()) if 0 <= i < len(ctx.get('analogs', []))]
-                        self._sent_point_names['alarm'] = [ctx['alarms'][i][2] for i in ctx.get('alarm_checked_ids', set()) if 0 <= i < len(ctx.get('alarms', []))]
+                            self._send_log(
+                                f"已发送 {ctx['station_name']} {kind} 报文，源 {local_desc} -> "
+                                f"目标 {target[0]}:{target[1]}，序号 {self._sn_counter}，"
+                                f"时间戳 {stamp}，长度 {len(packet)} 字节")
+                        self._last_sent = [x for x in self._last_sent
+                                           if x['context']['station_name'] != ctx['station_name']]
+                        self._last_sent.append({'context': ctx, 'timestamps': sent_stamps,
+                                                'analog_keys': set(analog_keys),
+                                                'alarm_keys': set(alarm_keys)})
                     except Exception as e:
                         self._send_log(f"站点 {ctx['station_name']} 发送失败：{e}")
                     finally:
                         if sock:
                             sock.close()
                 # 沿用 DH_TTK 的循环发送方式；设置为 0 或负数时只发送一轮。
-                interval = float(self.send_interval.get())
-                if interval <= 0 or self._send_stop.wait(interval):
+                if cfg['interval'] <= 0 or self._send_stop.wait(cfg['interval']):
                     break
         finally:
             self._send_running = False
             self._send_log("发送任务结束")
 
     def stop_send(self):
-        self._send_stop.set()
-        self._send_running = False
-        self._send_log("已请求停止发送")
+        """只置标志，由发送线程自己在 finally 里收尾（否则会开出第二条线程重复发送）。"""
+        if self._send_thread and self._send_thread.is_alive():
+            self._send_stop.set()
+            self._send_log("已请求停止发送")
+        else:
+            self._send_running = False
+            self._send_log("当前没有正在运行的发送任务")
 
     def validate_sent_points(self):
         if not self._last_sent:
@@ -2266,15 +2213,32 @@ class PointTableApp:
             self._send_log(f"数据库校验异常：{e}")
             traceback.print_exc()
 
+    @staticmethod
+    def _normalize_for_match(name):
+        """校验用归一化：去掉模块实例号（TH1-1电压 → TH1电压）和空白，避免系统性误判“失败”。
+
+        `-48V电源` 这类真带负号的名字不会被误删（要求 -数字 前面紧跟字母/数字/汉字）。
+        """
+        text = str(name or '').strip().casefold()
+        text = re.sub(r'(?<=[0-9a-z\u4e00-\u9fff])-\d+(?=\D|$)', '', text)
+        return re.sub(r'[\s_]+', '', text)
+
     def _match_validation_row(self, point_name, site, rows, kind):
-        exact = next((r for r in rows if str(r.get('DEVICE_NAME') or '').strip().casefold() == point_name.casefold()), None)
+        target = self._normalize_for_match(point_name)
+        exact = next((r for r in rows
+                      if self._normalize_for_match(r.get('DEVICE_NAME')) == target), None)
         if exact:
-            return {'point': point_name, 'db_name': exact.get('DEVICE_NAME'), 'station': exact.get('STATION_NAME') or site['name'], 'status': '通过'}
-        similar = [r for r in rows if self._safe_name_match(point_name, r.get('DEVICE_NAME'))]
+            return {'point': point_name, 'db_name': exact.get('DEVICE_NAME'),
+                    'station': exact.get('STATION_NAME') or site['name'], 'status': '通过'}
+        similar = [r for r in rows
+                   if self._safe_name_match(target, self._normalize_for_match(r.get('DEVICE_NAME')))]
         if similar:
-            best = max(similar, key=lambda r: self._name_similarity(point_name, r.get('DEVICE_NAME')))
-            return {'point': point_name, 'db_name': best.get('DEVICE_NAME'), 'station': best.get('STATION_NAME') or site['name'], 'status': '通过（相似）'}
-        return {'point': point_name, 'db_name': '未找到', 'station': site['name'], 'status': '失败：数据库未找到'}
+            best = max(similar, key=lambda r: self._name_similarity(
+                target, self._normalize_for_match(r.get('DEVICE_NAME'))))
+            return {'point': point_name, 'db_name': best.get('DEVICE_NAME'),
+                    'station': best.get('STATION_NAME') or site['name'], 'status': '通过（相似）'}
+        return {'point': point_name, 'db_name': '未找到', 'station': site['name'],
+                'status': '失败：数据库未找到'}
 
     def _show_validation_results(self, analog_rows, alarm_rows):
         """在同一个窗口中用 Notebook 分页展示模拟量、告警量校验结果。"""
@@ -2373,18 +2337,26 @@ class PointTableApp:
         bottom = ttk.Frame(win)
         bottom.pack(fill=X, padx=8, pady=(0, 8))
         ttk.Label(bottom, text=f"模拟量 {len(analog_rows)} 条；报警 {len(alarm_rows)} 条").pack(side=LEFT)
+        ttk.Label(bottom, foreground="#888",
+                  text="　注：报警校验匹配的是“当前仍未恢复的告警”，未限定时间窗，请结合发送时间人工确认。").pack(side=LEFT)
         ttk.Button(bottom, text="关闭", command=win.destroy).pack(side=RIGHT)
 
     # -------------------- 关闭 --------------------
     def on_close(self):
-        self.stop_send()
+        # 先让发送线程自己退出，避免关闭窗口后仍有线程在发包
+        self._send_stop.set()
+        if self._send_thread and self._send_thread.is_alive():
+            self._send_thread.join(1.5)
         if self._regen_after_id:
             try:
                 self.root.after_cancel(self._regen_after_id)
             except Exception:
                 pass
         if self.after_id:
-            self.root.after_cancel(self.after_id)
+            try:
+                self.root.after_cancel(self.after_id)
+            except Exception:
+                pass
         sys.stdout = self.original_stdout
         self.root.destroy()
 

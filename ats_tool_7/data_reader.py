@@ -351,7 +351,7 @@ def read_signal_table(file_path):
         column_map = {
             "signal_id": ["编号", "索引编号"],
             "name": ["信号机名称", "名称","信号机"],
-            "station": ["所属集中站", "集中站", "车站"]
+            "station": ["所属集中站", "集中站", "车站","所属集中区"]
         }
         raw = _read_excel_table_dynamic(file_path, actual_name, column_map)
         devices = []
@@ -382,7 +382,7 @@ def read_logic_section_table(file_path):
         column_map = {
             "section_id": ["编号", "索引编号"],
             "name": ["逻辑区段名称", "名称"],
-            "station": ["所属集中站", "集中站", "车站"]
+            "station": ["所属集中站", "集中站", "车站","所属集中区"]
         }
         raw = _read_excel_table_dynamic(file_path, actual_name, column_map)
         devices = []
@@ -413,7 +413,7 @@ def read_switch_table(file_path):
         column_map = {
             "switch_id": ["编号", "索引编号"],
             "name": ["道岔名称", "名称"],
-            "station": ["所属集中站", "集中站", "车站"]
+            "station": ["所属集中站", "集中站", "车站","所属集中区"]
         }
         raw = _read_excel_table_dynamic(file_path, actual_name, column_map)
         devices = []
