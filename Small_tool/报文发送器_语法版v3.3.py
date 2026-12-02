@@ -8,9 +8,11 @@ UDP / TCP Server 十六进制报文发送工具  v3.3
   Area 3（中下） 日志区：发送日志 + TCP Server 收到的数据都在这里
   Area 4（右）   报文模板列表区：读取 exe/脚本同级目录下“报文模板”文件夹（可多级子目录）
 
-v3.3 变更：
+v3.3 变更（后续追加 TR 指令）：
   日志区新增两个按钮——
     ① 格式化报文：去掉 # 注释与 {} [] 语法，还原成纯十六进制字节流打印到日志（不推进 L/P 计数）；
+    TR 指令：{} 内 2 字节及以上字段做“范围变化 + 字节反转”（小端），如 {00 20 TR(0,30)}，
+             与 T 共用“编辑 T 范围”的全局范围；格式化/帧长度按实际发出的字节计算。
     ② 计算帧长度：先格式化，再按字节数给出 4 字节十六进制长度（如 5 字节 → 00 00 00 05）。
        模板里若用 ( ... ) 圈出某一段（可跨行），只统计括号内的字节数；没圈括号就统计整段。
        日志里同时给出“低位在前”的写法，方便填 帧内容长度(低位在前) 这类字段。
@@ -35,6 +37,9 @@ v3.2 变更：
   {} 内：HEX + 可选指令
     {02 T(0,30)}      随机，十进制闭区间
     {02 T}            随机，使用“编辑 T 范围”的全局范围；未设置则字段满量程
+    {00 20 TR(0,30)}  随机 + 字节反转：值 0~30 变化，发出时低字节在前
+                      即 00 00 / 01 00 … 1E 00（2 字节及以上可用，共用全局范围）
+    {00 20 TR}        随机 + 字节反转，使用“编辑 T 范围”的全局范围
     {02 P}            自增，满量程后回 0
     {02 P(100)}       自增，最大值 100，到 100 后回初始字节值
     {02 L(55,255,33)} 按内联列表循环
@@ -193,8 +198,29 @@ GEN_MODE_CUMULATIVE = "cumulative"
 # <br> 分隔符
 BR_SPLIT_RE = re.compile(r"<\s*br\s*/?\s*>", re.IGNORECASE)
 
-# 模板里用 (...) 圈出“要计长度的部分”（可跨行）
-PAREN_RE = re.compile(r"\(([^()]*)\)", re.DOTALL)
+def find_paren_spans(text):
+    """找出“长度括注”里包着的内容（可跨行）。
+
+    只认 {} / [] 之外的括号：{00 20 TR(0,30)} 里的 (0,30) 是 TR 的参数，
+    不能当成“要计长度的部分”。返回内容列表；括号未闭合则忽略未闭合那段。
+    """
+    spans = []
+    depth = 0              # 处于 {} 或 [] 内的深度
+    start = None
+    for i, ch in enumerate(text):
+        if ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+        elif depth == 0:
+            if ch == "(":
+                if start is None:
+                    start = i + 1
+            elif ch == ")" and start is not None:
+                spans.append(text[start:i])
+                start = None
+    return spans
 
 TEMPLATE_DIR_NAME = "报文模板"
 
@@ -339,8 +365,9 @@ def read_text_file(path):
 # 报文解析
 # ============================================================
 
-# 指令：T / P / L，L 后面允许跟序号（L1 / L2 …）
-INSTR_RE = re.compile(r'([TtPpLl])(\d*)(?:\(([^)]*)\))?\s*$')
+# 指令：T / TR / P / L，L 后面允许跟序号（L1 / L2 …）
+# TR = 范围随机 + 字节反转（小端），必须 2 字节及以上
+INSTR_RE = re.compile(r'([Tt][Rr]|[TtPpLl])(\d*)(?:\(([^)]*)\))?\s*$')
 
 # 报文里的“区块”起始符：{ 变量区 / [ 时间戳区
 DELIM_RE = re.compile(r"[{\[]")
@@ -529,13 +556,19 @@ def compile_template(template: str, var_offset=0):
             nbytes = len(b)
             init_value = int.from_bytes(b, "big")
 
-            if instr == "t":
-                args = parse_numeric_args(args_str, 2, "T")
+            if instr in ("t", "tr"):
+                name = "TR" if instr == "tr" else "T"
+                args = parse_numeric_args(args_str, 2, name)
+                if instr == "tr" and nbytes < 2:
+                    raise ValueError(
+                        f"TR 用于 2 字节及以上的字段，当前只有 {nbytes} 字节"
+                        "（单字节反转没有意义，请用 T）"
+                    )
                 if args is not None:
                     if args[0] < 0:
-                        raise ValueError("T 范围不能为负")
+                        raise ValueError(f"{name} 范围不能为负")
                     if args[0] > args[1]:
-                        raise ValueError("T 范围最小值不能大于最大值")
+                        raise ValueError(f"{name} 范围最小值不能大于最大值")
             elif instr == "p":
                 args = parse_numeric_args(args_str, 1, "P")
                 if args is not None:
@@ -722,24 +755,30 @@ def _build_segment(parts, counters, slots, field_slot, t_range, dry=False):
             _, n, idx, instr, args, init_value, _level = part
             maxv = (1 << (8 * n)) - 1
 
-            if instr is None or instr == "t":
-                if instr == "t" and args is not None:
+            if instr is None or instr in ("t", "tr"):
+                name = "TR" if instr == "tr" else "T"
+                if instr and args is not None:
                     lo, hi = args
-                elif t_range is not None:
+                elif t_range is not None:    # TR 与 T 共用“编辑 T 范围”的全局范围
                     lo, hi = t_range
                 else:
                     lo, hi = 0, maxv
                 if lo < 0 or hi > maxv:
                     raise ValueError(
-                        f"T 范围 {lo}~{hi} 超出 {n} 字节字段可表示范围 0~{maxv}"
+                        f"{name} 范围 {lo}~{hi} 超出 {n} 字节字段可表示范围 0~{maxv}"
                     )
                 if lo > hi:
-                    raise ValueError("T 范围最小值不能大于最大值")
+                    raise ValueError(f"{name} 范围最小值不能大于最大值")
                 if dry:                      # 格式化预览：随机字段用初始值，便于复现
-                    v = min(max(init_value, lo), hi)
+                    base = init_value
+                    if instr == "tr":        # TR 的初始值按“发出去的字节”解释
+                        base = int.from_bytes(
+                            init_value.to_bytes(n, "big"), "little")
+                    v = min(max(base, lo), hi)
                 else:
                     v = random.randint(lo, hi)
-                out.extend(v.to_bytes(n, "big"))
+                b = v.to_bytes(n, "big")
+                out.extend(b[::-1] if instr == "tr" else b)   # TR：低字节在前
 
             elif instr == "p":
                 key = f"p_{idx}"
@@ -2383,7 +2422,7 @@ class App:
     def _paren_byte_count(self, raw_segment):
         """模板里用 (...) 圈出的部分有多少字节；没有括号返回 None。"""
         text = strip_comments(raw_segment)
-        spans = PAREN_RE.findall(text)
+        spans = find_paren_spans(text)
         if not spans:
             return None
         return sum(self._byte_width(x) for x in spans)

@@ -1,0 +1,116 @@
+AA                   #帧头(1B)=0xAA，帧开始标志#
+00 7C                #LEN(2B,Big Endian)=124，帧长度（从帧头到帧尾，共124字节）#
+70                   #MSG_ID(1B)=0x70，JZ_TO_MSS_ALARM_INFO，计轴→BDMS报警信息帧#
+[6A FB 99 03 ]       #STAMP(4B,Big Endian)=1794873603，时间戳（北京时间）2026-11-17 08:00:03#
+01 8B 71 FE          #SN(4B,Big Endian)=25915902，报文序列号#
+00 16                #AXLE_INDEX(2B,Big Endian)=22，计轴子系统车站编号#
+82                   #AXLE_SECTION_STATUS 计轴区段状态(1B)=0x82 → D7D6=10:24V正常；D5D4=00:复零状态未知；D3D2=00:轨道继电器状态未知；D1D0=10:硬件空闲#
+82                   #AXLE_SECTION_STATUS 计轴区段状态(1B)=0x82 → D7D6=10:24V正常；D5D4=00:复零状态未知；D3D2=00:轨道继电器状态未知；D1D0=10:硬件空闲#
+82                   #AXLE_SECTION_STATUS 计轴区段状态(1B)=0x82 → D7D6=10:24V正常；D5D4=00:复零状态未知；D3D2=00:轨道继电器状态未知；D1D0=10:硬件空闲#
+82                   #AXLE_SECTION_STATUS 计轴区段状态(1B)=0x82 → D7D6=10:24V正常；D5D4=00:复零状态未知；D3D2=00:轨道继电器状态未知；D1D0=10:硬件空闲#
+82                   #AXLE_SECTION_STATUS 计轴区段状态(1B)=0x82 → D7D6=10:24V正常；D5D4=00:复零状态未知；D3D2=00:轨道继电器状态未知；D1D0=10:硬件空闲#
+82                   #AXLE_SECTION_STATUS 计轴区段状态(1B)=0x82 → D7D6=10:24V正常；D5D4=00:复零状态未知；D3D2=00:轨道继电器状态未知；D1D0=10:硬件空闲#
+82                   #AXLE_SECTION_STATUS 计轴区段状态(1B)=0x82 → D7D6=10:24V正常；D5D4=00:复零状态未知；D3D2=00:轨道继电器状态未知；D1D0=10:硬件空闲#
+82                   #AXLE_SECTION_STATUS 计轴区段状态(1B)=0x82 → D7D6=10:24V正常；D5D4=00:复零状态未知；D3D2=00:轨道继电器状态未知；D1D0=10:硬件空闲#
+82                   #AXLE_SECTION_STATUS 计轴区段状态(1B)=0x82 → D7D6=10:24V正常；D5D4=00:复零状态未知；D3D2=00:轨道继电器状态未知；D1D0=10:硬件空闲#
+82                   #AXLE_SECTION_STATUS 计轴区段状态(1B)=0x82 → D7D6=10:24V正常；D5D4=00:复零状态未知；D3D2=00:轨道继电器状态未知；D1D0=10:硬件空闲#
+82                   #AXLE_SECTION_STATUS 计轴区段状态(1B)=0x82 → D7D6=10:24V正常；D5D4=00:复零状态未知；D3D2=00:轨道继电器状态未知；D1D0=10:硬件空闲#
+82                   #AXLE_SECTION_STATUS 计轴区段状态(1B)=0x82 → D7D6=10:24V正常；D5D4=00:复零状态未知；D3D2=00:轨道继电器状态未知；D1D0=10:硬件空闲#
+82                   #AXLE_SECTION_STATUS 计轴区段状态(1B)=0x82 → D7D6=10:24V正常；D5D4=00:复零状态未知；D3D2=00:轨道继电器状态未知；D1D0=10:硬件空闲#
+82                   #AXLE_SECTION_STATUS 计轴区段状态(1B)=0x82 → D7D6=10:24V正常；D5D4=00:复零状态未知；D3D2=00:轨道继电器状态未知；D1D0=10:硬件空闲#
+82                   #AXLE_SECTION_STATUS 计轴区段状态(1B)=0x82 → D7D6=10:24V正常；D5D4=00:复零状态未知；D3D2=00:轨道继电器状态未知；D1D0=10:硬件空闲#
+82                   #AXLE_SECTION_STATUS 计轴区段状态(1B)=0x82 → D7D6=10:24V正常；D5D4=00:复零状态未知；D3D2=00:轨道继电器状态未知；D1D0=10:硬件空闲#
+82                   #AXLE_SECTION_STATUS 计轴区段状态(1B)=0x82 → D7D6=10:24V正常；D5D4=00:复零状态未知；D3D2=00:轨道继电器状态未知；D1D0=10:硬件空闲#
+82                   #AXLE_SECTION_STATUS 计轴区段状态(1B)=0x82 → D7D6=10:24V正常；D5D4=00:复零状态未知；D3D2=00:轨道继电器状态未知；D1D0=10:硬件空闲#
+82                   #AXLE_SECTION_STATUS 计轴区段状态(1B)=0x82 → D7D6=10:24V正常；D5D4=00:复零状态未知；D3D2=00:轨道继电器状态未知；D1D0=10:硬件空闲#
+82                   #AXLE_SECTION_STATUS 计轴区段状态(1B)=0x82 → D7D6=10:24V正常；D5D4=00:复零状态未知；D3D2=00:轨道继电器状态未知；D1D0=10:硬件空闲#
+82                   #AXLE_SECTION_STATUS 计轴区段状态(1B)=0x82 → D7D6=10:24V正常；D5D4=00:复零状态未知；D3D2=00:轨道继电器状态未知；D1D0=10:硬件空闲#
+82                   #AXLE_SECTION_STATUS 计轴区段状态(1B)=0x82 → D7D6=10:24V正常；D5D4=00:复零状态未知；D3D2=00:轨道继电器状态未知；D1D0=10:硬件空闲#
+82                   #AXLE_SECTION_STATUS 计轴区段状态(1B)=0x82 → D7D6=10:24V正常；D5D4=00:复零状态未知；D3D2=00:轨道继电器状态未知；D1D0=10:硬件空闲#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+0A                   #AXLE_SENSOR_STATUS 传感器状态(1B)=0x0A → D3D2=10:12V正常；D1D0=10:传感器通道正常；D7~D4未使用#
+01                   #AXLE_APM_STATUS 放大板状态(1B)=0x01，板在位#
+01                   #AXLE_APM_STATUS 放大板状态(1B)=0x01，板在位#
+01                   #AXLE_APM_STATUS 放大板状态(1B)=0x01，板在位#
+01                   #AXLE_APM_STATUS 放大板状态(1B)=0x01，板在位#
+01                   #AXLE_APM_STATUS 放大板状态(1B)=0x01，板在位#
+01                   #AXLE_APM_STATUS 放大板状态(1B)=0x01，板在位#
+01                   #AXLE_APM_STATUS 放大板状态(1B)=0x01，板在位#
+01                   #AXLE_APM_STATUS 放大板状态(1B)=0x01，板在位#
+01                   #AXLE_APM_STATUS 放大板状态(1B)=0x01，板在位#
+01                   #AXLE_APM_STATUS 放大板状态(1B)=0x01，板在位#
+01                   #AXLE_APM_STATUS 放大板状态(1B)=0x01，板在位#
+01                   #AXLE_APM_STATUS 放大板状态(1B)=0x01，板在位#
+01                   #AXLE_APM_STATUS 放大板状态(1B)=0x01，板在位#
+01                   #AXLE_AXLE_STATUS 计轴板状态(1B)=0x01，板在位#
+01                   #AXLE_AXLE_STATUS 计轴板状态(1B)=0x01，板在位#
+01                   #AXLE_AXLE_STATUS 计轴板状态(1B)=0x01，板在位#
+01                   #AXLE_AXLE_STATUS 计轴板状态(1B)=0x01，板在位#
+01                   #AXLE_AXLE_STATUS 计轴板状态(1B)=0x01，板在位#
+01                   #AXLE_AXLE_STATUS 计轴板状态(1B)=0x01，板在位#
+01                   #AXLE_AXLE_STATUS 计轴板状态(1B)=0x01，板在位#
+01                   #AXLE_AXLE_STATUS 计轴板状态(1B)=0x01，板在位#
+01                   #AXLE_AXLE_STATUS 计轴板状态(1B)=0x01，板在位#
+01                   #AXLE_AXLE_STATUS 计轴板状态(1B)=0x01，板在位#
+01                   #AXLE_AXLE_STATUS 计轴板状态(1B)=0x01，板在位#
+01                   #AXLE_AXLE_STATUS 计轴板状态(1B)=0x01，板在位#
+01                   #AXLE_AXLE_STATUS 计轴板状态(1B)=0x01，板在位#
+01                   #AXLE_AXLE_STATUS 计轴板状态(1B)=0x01，板在位#
+01                   #AXLE_AXLE_STATUS 计轴板状态(1B)=0x01，板在位#
+01                   #AXLE_AXLE_STATUS 计轴板状态(1B)=0x01，板在位#
+01                   #AXLE_AXLE_STATUS 计轴板状态(1B)=0x01，板在位#
+01                   #AXLE_AXLE_STATUS 计轴板状态(1B)=0x01，板在位#
+01                   #AXLE_AXLE_STATUS 计轴板状态(1B)=0x01，板在位#
+01                   #AXLE_AXLE_STATUS 计轴板状态(1B)=0x01，板在位#
+01                   #AXLE_AXLE_STATUS 计轴板状态(1B)=0x01，板在位#
+01                   #AXLE_AXLE_STATUS 计轴板状态(1B)=0x01，板在位#
+01                   #AXLE_AXLE_STATUS 计轴板状态(1B)=0x01，板在位#
+01                   #AXLE_OUTPUT_STATUS 输出板状态(1B)=0x01，板在位#
+01                   #AXLE_OUTPUT_STATUS 输出板状态(1B)=0x01，板在位#
+01                   #AXLE_OUTPUT_STATUS 输出板状态(1B)=0x01，板在位#
+01                   #AXLE_OUTPUT_STATUS 输出板状态(1B)=0x01，板在位#
+01                   #AXLE_OUTPUT_STATUS 输出板状态(1B)=0x01，板在位#
+01                   #AXLE_OUTPUT_STATUS 输出板状态(1B)=0x01，板在位#
+01                   #AXLE_OUTPUT_STATUS 输出板状态(1B)=0x01，板在位#
+01                   #AXLE_OUTPUT_STATUS 输出板状态(1B)=0x01，板在位#
+01                   #AXLE_OUTPUT_STATUS 输出板状态(1B)=0x01，板在位#
+01                   #AXLE_OUTPUT_STATUS 输出板状态(1B)=0x01，板在位#
+01                   #AXLE_OUTPUT_STATUS 输出板状态(1B)=0x01，板在位#
+01                   #AXLE_OUTPUT_STATUS 输出板状态(1B)=0x01，板在位#
+01                   #AXLE_OUTPUT_STATUS 输出板状态(1B)=0x01，板在位#
+01                   #AXLE_OUTPUT_STATUS 输出板状态(1B)=0x01，板在位#
+01                   #AXLE_OUTPUT_STATUS 输出板状态(1B)=0x01，板在位#
+01                   #AXLE_OUTPUT_STATUS 输出板状态(1B)=0x01，板在位#
+01                   #AXLE_OUTPUT_STATUS 输出板状态(1B)=0x01，板在位#
+01                   #AXLE_OUTPUT_STATUS 输出板状态(1B)=0x01，板在位#
+01                   #AXLE_OUTPUT_STATUS 输出板状态(1B)=0x01，板在位#
+01                   #AXLE_OUTPUT_STATUS 输出板状态(1B)=0x01，板在位#
+01                   #AXLE_OUTPUT_STATUS 输出板状态(1B)=0x01，板在位#
+01                   #AXLE_OUTPUT_STATUS 输出板状态(1B)=0x01，板在位#
+01                   #AXLE_OUTPUT_STATUS 输出板状态(1B)=0x01，板在位#
+01                   #MASTER_SLAVE_COM 计轴机柜(0)监测主机箱状态(1B)=0x01，通信正常#
+02                   #MASTER_SLAVE_COM 计轴机柜(1)监测主机箱状态(1B)=0x02，通信故障（故障态）#
+AA                   #END 帧结束标识(1B)=0xAA（表格3未列出，按帧尾与LEN推定）#
