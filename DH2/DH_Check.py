@@ -19,8 +19,16 @@ import difflib
 import tkinter as tk
 from tkinter import *
 from tkinter import ttk
-from tkinter import filedialog, scrolledtext
-import chardet
+from tkinter import filedialog, scrolledtext, messagebox
+
+# chardet 只用于给编码探测提供“提示”，真正解码还有 gb18030/gbk/big5 兜底，
+# 所以做成可选依赖：打包时漏了它也不会一启动就 ModuleNotFoundError。
+try:
+    import chardet
+    CHARDET_AVAILABLE = True
+except ImportError:
+    chardet = None
+    CHARDET_AVAILABLE = False
 
 try:
     import pymysql
@@ -28,6 +36,29 @@ try:
 except ImportError:
     pymysql = None
     PYMYSQL_AVAILABLE = False
+
+
+class _NullStream:
+    """PyInstaller --windowed 下没有控制台，sys.stdout/stderr 为 None。
+
+    此时任何 print() 或 traceback.print_exc() 都会抛 AttributeError，
+    先塞一个空流兜住，避免“窗口都没出来就退出”。
+    """
+
+    def write(self, *_):
+        pass
+
+    def flush(self):
+        pass
+
+    def isatty(self):
+        return False
+
+
+if sys.stdout is None:
+    sys.stdout = _NullStream()
+if sys.stderr is None:
+    sys.stderr = _NullStream()
 
 
 # ============================================================
@@ -241,7 +272,13 @@ class PublicFunc:
         except UnicodeDecodeError:
             pass
 
-        detected = chardet.detect(raw) or {}
+        # chardet 只是“提示”，缺失时直接走下面的 gb18030/gbk/big5 兜底链
+        detected = {}
+        if CHARDET_AVAILABLE:
+            try:
+                detected = chardet.detect(raw) or {}
+            except Exception:
+                detected = {}
         enc = detected.get('encoding')
         confidence = float(detected.get('confidence') or 0)
         candidates = []
@@ -941,6 +978,367 @@ def get_powerdh_anolog(file_path, file_name, is_alarm, is_use_alarm, is_use_anal
 
 
 # ============================================================
+# 四-2、报文解析（上面生成逻辑的逆向解码）
+# ============================================================
+class _ByteCursor:
+    """按字节顺序读报文，越界时给出能看懂的提示。"""
+
+    def __init__(self, data):
+        self.data = data
+        self.pos = 0
+
+    def left(self):
+        return len(self.data) - self.pos
+
+    def take(self, n, label):
+        if n < 0:
+            raise ValueError(f'字段长度异常：{label}')
+        if self.pos + n > len(self.data):
+            raise ValueError(f'报文长度不足：读取“{label}”需要 {n} 字节，实际只剩 {self.left()} 字节')
+        chunk = self.data[self.pos:self.pos + n]
+        self.pos += n
+        return chunk
+
+    def u8(self, label):
+        return self.take(1, label)[0]
+
+    def u16(self, label):
+        return int.from_bytes(self.take(2, label), 'big')
+
+    def rest(self):
+        return self.data[self.pos:]
+
+
+def split_report_frame(hex_text, func):
+    """把粘贴进来的报文拆成：帧头、消息体、结束标识与 CRC，并做基本校验。"""
+    text = str(hex_text or '').strip()
+    if not text:
+        raise ValueError('请先输入报文内容')
+    if re.search(r'[\[\]#]', text):
+        raise ValueError('输入里含模板占位符（[] 或 #注释#），'
+                         '请粘贴“生成报文”页里已经生成的十六进制报文')
+    clean = re.sub(r'[^0-9A-Fa-f]', '', text)
+    if not clean:
+        raise ValueError('没有识别到十六进制内容')
+    if len(clean) % 2:
+        raise ValueError(f'十六进制长度为奇数（{len(clean)}），报文可能不完整')
+    data = bytes.fromhex(clean)
+    if len(data) < 12:
+        raise ValueError(f'报文太短（{len(data)} 字节），至少应有 12 字节')
+    if data[0] != 0xAA:
+        raise ValueError(f'帧起始标志应为 AA，实际是 {data[0]:02X}')
+
+    declared = int.from_bytes(data[1:3], 'big')
+    body = data[3:]
+    warnings = []
+    if declared != len(body):
+        warnings.append(f'长度字段声明 {declared} 字节，实际 {len(body)} 字节，二者不一致')
+    if len(body) < 5:
+        raise ValueError('报文长度不足，缺少结束标识或 CRC')
+    if body[-5] != 0x55:
+        warnings.append(f'结束标识应为 55，实际是 {body[-5]:02X}')
+
+    crc_recv = int.from_bytes(body[-4:], 'big')
+    crc_calc = func.crc32_ccitt(body[:-4])
+    if crc_recv != crc_calc:
+        warnings.append(f'CRC 校验不通过：报文内 {crc_recv:08X}，本地计算 {crc_calc:08X}')
+
+    return {
+        'data': data, 'declared': declared, 'body_len': len(body),
+        'payload': body[:-5], 'warnings': warnings,
+        'crc_ok': crc_recv == crc_calc, 'crc_recv': crc_recv, 'crc_calc': crc_calc,
+    }
+
+
+def format_hex_dump(data, per_line=16):
+    """十六进制 + 偏移 + ASCII 的常规 dump，便于对照原始报文。"""
+    lines = []
+    for off in range(0, len(data), per_line):
+        chunk = data[off:off + per_line]
+        hex_part = ' '.join(f'{b:02X}' for b in chunk).ljust(per_line * 3 - 1)
+        ascii_part = ''.join(chr(b) if 32 <= b < 127 else '.' for b in chunk)
+        lines.append(f'{off:04X}  {hex_part}  |{ascii_part}|')
+    return '\n'.join(lines)
+
+
+def _fmt_ts(ts):
+    try:
+        return time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))
+    except Exception:
+        return '非法时间'
+
+
+def _point_name(names, i, prefix=''):
+    """点表里取第 i 个点位名；取不到时明确标出来，而不是留空。"""
+    if i < len(names) and names[i]:
+        return f'{prefix}{names[i]}'
+    return '（点表无此点位）'
+
+
+def _add_count_warning(warnings, label, declared, table_len):
+    if declared != table_len:
+        warnings.append(f'{label}：报文内 {declared} 个，点表里 {table_len} 个，'
+                        '多出的点位无法命名，缺少的不会出现在报文里')
+
+
+def _decode_analog_rows(cur, count, names, label, warnings, prefix=''):
+    """模拟量：每个点位 2 字节无符号（生成侧的 int_to_hex(val, 4)）。"""
+    rows = []
+    for i in range(count):
+        chunk = cur.take(2, f'{label}第 {i + 1} 个')
+        value = int.from_bytes(chunk, 'big')
+        name = _point_name(names, i, prefix)
+        note = '2 字节无符号整数'
+        show = str(value)
+        if '电压' in name:
+            note += '；点表按 0.01 单位（原始值 ÷ 100）'
+            show = f'{value}  (={value / 100:.2f})'
+        rows.append({'index': i + 1, 'name': name, 'raw': chunk.hex().upper(),
+                     'value': show, 'note': note})
+    _add_count_warning(warnings, label, count, len(names))
+    return rows
+
+
+def _decode_state_rows(cur, count, names, label, warnings):
+    """开关状态量：每个点位 1 字节，生成侧写的是 0x00/0x01。"""
+    rows = []
+    for i in range(count):
+        chunk = cur.take(1, f'{label}第 {i + 1} 个')
+        value = chunk[0]
+        if value == 0x01:
+            show = '1（合 / 动作）'
+        elif value == 0x00:
+            show = '0（分 / 复归）'
+        else:
+            show = f'0x{value:02X}（未定义）'
+        rows.append({'index': i + 1, 'name': _point_name(names, i),
+                     'raw': chunk.hex().upper(), 'value': show,
+                     'note': '1 字节状态量'})
+    _add_count_warning(warnings, label, count, len(names))
+    return rows
+
+
+def _decode_alarm_rows(cur, count, names, label, warnings, stats, prefix=''):
+    """告警量：位图，点位 i → 字节 i//8 的第 i%8 位。"""
+    byte_num = math.ceil(count / 8) if count > 0 else 0
+    bitmap = cur.take(byte_num, f'{label}位图')
+    rows = []
+    for i in range(count):
+        bit = (bitmap[i // 8] >> (i % 8)) & 1
+        if bit:
+            stats['alarm_on'] += 1
+        rows.append({'index': i + 1, 'name': _point_name(names, i, prefix),
+                     'raw': f'bit{(i % 8)}={bit}',
+                     'value': '1（报警）' if bit else '0（正常）',
+                     'note': f'位图第 {i // 8 + 1} 字节（0x{bitmap[i // 8]:02X}）的 bit{i % 8}'})
+    if byte_num:
+        rows.append({'index': '—', 'name': '原始位图', 'raw': bitmap.hex().upper(),
+                     'value': f'{byte_num} 字节',
+                     'note': '点位 i 对应字节 i//8、bit i%8；低位在前'})
+    _add_count_warning(warnings, label, count, len(names))
+    return rows
+
+
+def _decode_device_block(cur, mod, kind, index, out, warnings):
+    """UPS/BAT 单台设备的数据块：序号 + 模拟量 + 告警位图。"""
+    stats = out['stats']
+    label = f'{kind}{index + 1}'
+    no = cur.u8(f'{label} 序号')
+    analog_names = mod['analog'] if mod else []
+    alarm_names = mod['alarm'] if mod else []
+    analog_count = cur.u16(f'{label} 模拟量个数')
+    rows = []
+    for i in range(analog_count):
+        chunk = cur.take(4, f'{label}第 {i + 1} 个模拟量')
+        value = struct.unpack('<f', chunk)[0]
+        if math.isnan(value) or math.isinf(value):
+            show = f'{value}'
+        else:
+            show = f'{value:.4f}'.rstrip('0').rstrip('.') or '0'
+        rows.append({'index': i + 1, 'name': _point_name(analog_names, i),
+                     'raw': chunk.hex().upper(), 'value': show,
+                     'note': '4 字节小端 IEEE754 单精度浮点'})
+    _add_count_warning(warnings, f'{label} 模拟量', analog_count, len(analog_names))
+
+    alarm_count = cur.u16(f'{label} 告警量个数')
+    alarm_rows = _decode_alarm_rows(cur, alarm_count, alarm_names,
+                                    f'{label} 告警量', warnings, stats)
+    out['sections'].append({
+        'title': f'{kind} 第 {index + 1} 台（报文内序号 0x{no:02X}，'
+                 f'点名 {mod["name"] if mod else "点表无此设备"}）',
+        'note': f'模拟量 {analog_count} 个、告警量 {alarm_count} 个'
+                + ('' if mod else '；点表里找不到对应设备，点位无法命名'),
+        'rows': rows + alarm_rows,
+    })
+    if not mod:
+        warnings.append(f'{label}：点表里没有第 {index + 1} 台 {kind} 设备，该块点位无法命名')
+
+
+def _decode_power_payload(cur, lines, out):
+    """0x30 电源屏报文：输入模拟量 → 开关状态量 → 告警 → 输出模拟量 → 模块。"""
+    parsed = parse_power_data(lines)
+    warnings = out['warnings']
+    stats = out['stats']
+    base = 3  # payload 在整帧里的起始偏移（AA + 长度 2 字节）
+
+    start = base + cur.pos
+    count = cur.u16('输入模拟量个数')
+    _section(out, f'输入模拟量（{count} 个）', f'帧内偏移 {start}，每点 2 字节',
+             _decode_analog_rows(cur, count, parsed['input_analog'], '输入模拟量', warnings))
+
+    start = base + cur.pos
+    count = cur.u16('开关状态量个数')
+    _section(out, f'开关状态量（{count} 个）', f'帧内偏移 {start}，每点 1 字节',
+             _decode_state_rows(cur, count, parsed['state'], '开关状态量', warnings))
+
+    start = base + cur.pos
+    count = cur.u16('告警量个数')
+    _section(out, f'输入告警（{count} 个）', f'帧内偏移 {start}，位图 {math.ceil(count / 8) if count else 0} 字节',
+             _decode_alarm_rows(cur, count, parsed['alarm'], '输入告警', warnings, stats))
+
+    start = base + cur.pos
+    count = cur.u16('输出模拟量个数')
+    _section(out, f'输出模拟量（{count} 个）', f'帧内偏移 {start}，每点 2 字节',
+             _decode_analog_rows(cur, count, parsed['output_analog'], '输出模拟量', warnings))
+
+    start = base + cur.pos
+    type_count = cur.u8('模块类型总数')
+    table_mods = parsed['modules']
+    if type_count != len(table_mods):
+        warnings.append(f'模块类型：报文内 {type_count} 种，点表里 {len(table_mods)} 种')
+    code_to_name = {str(v).upper(): k for k, v in MODULE_NAME_CODE.items()}
+    for t in range(type_count):
+        type_code = cur.u8(f'第 {t + 1} 种模块类型码')
+        m_count = cur.u8(f'第 {t + 1} 种模块数量')
+        mod = table_mods[t] if t < len(table_mods) else None
+        type_name = code_to_name.get(f'{type_code:02X}', '未知类型码')
+        rows = []
+        for inst in range(m_count):
+            idx = cur.u8(f'第 {t + 1} 种模块第 {inst + 1} 台序号')
+            inst_name = f'{mod["name"]}-{inst + 1}' if (mod and m_count > 1) else (mod['name'] if mod else '')
+            a_count = cur.u16('模块模拟量个数')
+            inst_rows = _decode_analog_rows(cur, a_count, mod['analog'] if mod else [],
+                                            f'模块第 {inst + 1} 台模拟量', warnings,
+                                            prefix=inst_name)
+            s_count = cur.u16('模块状态量个数')
+            inst_rows += _decode_state_rows(cur, s_count, mod['state'] if mod else [],
+                                            f'模块第 {inst + 1} 台状态量', warnings)
+            al_count = cur.u16('模块告警量个数')
+            inst_rows += _decode_alarm_rows(cur, al_count, mod['alarm'] if mod else [],
+                                            f'模块第 {inst + 1} 台告警量', warnings, stats,
+                                            prefix=inst_name)
+            rows.append({'index': f'#{inst + 1}', 'name': f'实例 {inst_name or "?"}'
+                                                         f'（帧内序号 0x{idx:02X}）',
+                         'raw': '', 'value': f'模拟量 {a_count} / 状态 {s_count} / 告警 {al_count}',
+                         'note': '本实例下的点位见后续行'})
+            rows.extend(inst_rows)
+        _section(out, f'模块类型 0x{type_code:02X}（{type_name}）× {m_count} 台',
+                 f'帧内偏移 {start}，点表第 {t + 1} 种类型 {mod["name"] if mod else "缺失"}',
+                 rows)
+
+
+def _decode_ups_payload(cur, lines, protocol, out):
+    """0x33 UPS/BAT 报文：DH2 有 UPS、BAT 两组数量，DH1 只有 UPS 数量。"""
+    modules = collect_ups_bat_modules(lines)
+    ups_mods = [m for m in modules if m['kind'] == 'ups']
+    bat_mods = [m for m in modules if m['kind'] == 'bat']
+
+    ups_count = cur.u8('UPS 数量')
+    bat_count = cur.u8('BAT 数量') if protocol == 'DH2' else 0
+    if protocol != 'DH2':
+        out['warnings'].append('按 DH1 解析：报文内没有 BAT 数量字段')
+    if ups_count != len(ups_mods):
+        out['warnings'].append(f'UPS 数量：报文内 {ups_count} 台，点表里 {len(ups_mods)} 台')
+    if bat_count != len(bat_mods):
+        out['warnings'].append(f'BAT 数量：报文内 {bat_count} 台，点表里 {len(bat_mods)} 台')
+
+    for i in range(ups_count):
+        _decode_device_block(cur, ups_mods[i] if i < len(ups_mods) else None, 'UPS', i, out, out['warnings'])
+    for i in range(bat_count):
+        _decode_device_block(cur, bat_mods[i] if i < len(bat_mods) else None, 'BAT', i, out, out['warnings'])
+
+
+def _section(out, title, note, rows):
+    out['sections'].append({'title': title, 'note': note, 'rows': rows})
+
+
+def parse_report_message(lines, protocol, hex_text, func):
+    """按点表解析一条报文，返回可直接渲染的结构（点位名 + 注释 + 原始字节）。"""
+    if not lines:
+        raise ValueError('点表为空，无法按点位解析')
+    frame = split_report_frame(hex_text, func)
+    cur = _ByteCursor(frame['payload'])
+    out = {
+        'protocol': protocol or '未知',
+        'header': [], 'sections': [], 'warnings': frame['warnings'],
+        'stats': {'alarm_on': 0},
+        'raw': frame['data'], 'raw_hex': func.data_format(frame['data'].hex().upper()),
+        'declared': frame['declared'], 'byte_len': len(frame['data']),
+        'crc_ok': frame['crc_ok'], 'crc_recv': frame['crc_recv'], 'crc_calc': frame['crc_calc'],
+    }
+    header = out['header']
+
+    def add(field, offset, raw, value, note):
+        header.append((field, f'{offset:04X}', len(raw), raw.hex().upper(), value, note))
+
+    add('帧起始标志', 0, frame['data'][0:1], 'AA', '固定 0xAA')
+    add('帧长度', 1, frame['data'][1:3], str(frame['declared']),
+        '不含 AA 与长度本身；与实际长度' + ('一致' if frame['declared'] == frame['body_len'] else '不一致'))
+
+    msg_type = cur.u8('Message Type')
+    type_map = {0x30: '电源屏数据', 0x33: 'UPS/BAT 数据'}
+    out['msg_type'] = msg_type
+    out['msg_type_name'] = type_map.get(msg_type, '未知类型')
+    add('Message Type', 3, bytes([msg_type]), f'0x{msg_type:02X}',
+        f'{out["msg_type_name"]}（0x30=电源屏、0x33=UPS/BAT）')
+
+    ts_raw = cur.take(4, '时间戳')
+    ts = int.from_bytes(ts_raw, 'big')
+    add('时间戳', 3 + cur.pos - 4, ts_raw, str(ts), f'Unix 秒 → {_fmt_ts(ts)}')
+
+    station_raw = cur.take(1, '站点编号')
+    add('站点编号', 3 + cur.pos - 1, station_raw, str(station_raw[0]), '1 字节')
+    sn_raw = cur.take(4, '报文序列号')
+    add('报文序列号', 3 + cur.pos - 4, sn_raw, str(int.from_bytes(sn_raw, 'big')), '4 字节')
+
+    if msg_type not in (0x30, 0x33):
+        raise ValueError(f'不支持的 Message Type：0x{msg_type:02X}')
+    # 解析中途长度不够时保留已解析部分，并把原因带出来，便于定位是点表还是报文的问题
+    try:
+        if msg_type == 0x30:
+            _decode_power_payload(cur, lines, out)
+        else:
+            _decode_ups_payload(cur, lines, protocol, out)
+    except ValueError as e:
+        out['parse_error'] = str(e)
+        out['warnings'].append(f'解析在中途中断：{e}（已解析的部分仍可查看）')
+    out['truncated'] = bool(out.get('parse_error'))
+
+    # payload 已去掉末尾 5 字节（55 + CRC），这里剩下的就是没被任何字段消费的字节
+    tail = cur.rest()
+    if tail:
+        out['warnings'].append(f'消息体解析后还剩 {len(tail)} 字节未被任何字段消费，'
+                               '报文结构与点表可能不一致')
+        add('未消费数据', 3 + len(frame['payload']) - len(tail), tail,
+            f'{len(tail)} 字节', '多出来的数据，请核对点表与报文是否配套')
+
+    end_off = 3 + len(frame['payload'])
+    tail_data = frame['data'][end_off:end_off + 5]
+    if len(tail_data) >= 1:
+        add('结束标识', end_off, tail_data[0:1], f'{tail_data[0]:02X}', '固定 0x55')
+    if len(tail_data) >= 5:
+        add('CRC 校验', end_off + 1, tail_data[1:5], f'{frame["crc_recv"]:08X}',
+            f'本地计算 {frame["crc_calc"]:08X} → ' + ('通过' if frame['crc_ok'] else '不通过'))
+
+    out['summary'] = {
+        'points': sum(len(s['rows']) for s in out['sections']),
+        'alarm_on': out['stats']['alarm_on'],
+        'sections': len(out['sections']),
+    }
+    return out
+
+
+# ============================================================
 # 五、GUI
 # ============================================================
 class PointTableApp:
@@ -980,6 +1378,14 @@ class PointTableApp:
         self.protocol = tk.StringVar(value="DH1")
         self.zero_analog = tk.BooleanVar(value=False)
         self.is_alarm = tk.BooleanVar(value=True)
+
+        # 报文解析页的独立状态（不依赖左侧文件列表）
+        self.parse_file_display = tk.StringVar(value="未选择（点“选择点表文件”或用左侧当前文件）")
+        self.parse_protocol = tk.StringVar(value="未识别")
+        self.parse_table_summary = tk.StringVar(value="")
+        self._parse_lines = None
+        self._parse_protocol = None
+        self._parse_result = None
 
         self.log_queue = queue.Queue()
         self.send_log_queue = queue.Queue()
@@ -1180,6 +1586,10 @@ class PointTableApp:
         self.tab_message = ttk.Frame(self.notebook)
         self.notebook.add(self.tab_message, text="生成报文")
         self._build_message_tab()
+
+        self.tab_parse = ttk.Frame(self.notebook)
+        self.notebook.add(self.tab_parse, text="报文解析")
+        self._build_parse_tab()
 
         self.tab_send = ttk.Frame(self.notebook)
         self.notebook.add(self.tab_send, text="发送报文")
@@ -1388,6 +1798,329 @@ class PointTableApp:
         text = scrolledtext.ScrolledText(frame, font=("Consolas", 9))
         text.pack(fill=BOTH, expand=True)
         return text
+
+    # -------------------- 报文解析页 --------------------
+    def _build_parse_tab(self):
+        outer = ttk.Frame(self.tab_parse, padding=8)
+        outer.pack(fill=BOTH, expand=True)
+
+        step1 = ttk.LabelFrame(outer, text="① 上传点表文件", padding=8)
+        step1.pack(fill=X, pady=(0, 6))
+        row1 = ttk.Frame(step1)
+        row1.pack(fill=X)
+        ttk.Button(row1, text="选择点表文件", command=self.select_parse_file).pack(side=LEFT)
+        ttk.Entry(row1, textvariable=self.parse_file_display,
+                  state="readonly").pack(side=LEFT, fill=X, expand=True, padx=6)
+        ttk.Button(row1, text="沿用左侧当前文件",
+                   command=self.use_displayed_file_for_parse).pack(side=LEFT)
+
+        step2 = ttk.LabelFrame(outer, text="② 识别协议", padding=8)
+        step2.pack(fill=X, pady=(0, 6))
+        row2 = ttk.Frame(step2)
+        row2.pack(fill=X)
+        ttk.Label(row2, text="识别结果：").pack(side=LEFT)
+        ttk.Label(row2, textvariable=self.parse_protocol, foreground="blue",
+                  font=("", 11, "bold")).pack(side=LEFT, padx=4)
+        ttk.Label(row2, textvariable=self.parse_table_summary,
+                  foreground="#666").pack(side=LEFT, padx=12)
+
+        step3 = ttk.LabelFrame(
+            outer, text="③ 输入报文（十六进制，可直接从“生成报文”页复制粘贴）", padding=8)
+        step3.pack(fill=X, pady=(0, 6))
+        self.parse_input_text = scrolledtext.ScrolledText(
+            step3, height=6, font=("Consolas", 9), wrap=tk.WORD)
+        self.parse_input_text.pack(fill=BOTH, expand=True)
+
+        step4 = ttk.Frame(outer)
+        step4.pack(fill=X, pady=(0, 6))
+        ttk.Button(step4, text="④ 解析报文", command=self.do_parse_message).pack(side=LEFT)
+        ttk.Button(step4, text="清空报文",
+                   command=lambda: self.parse_input_text.delete('1.0', tk.END)).pack(side=LEFT, padx=6)
+        ttk.Label(step4, text="解析成功后会弹出提示，点“查看解析内容”看完整明细。",
+                  foreground="#888").pack(side=LEFT, padx=10)
+
+        result_frame = ttk.LabelFrame(outer, text="解析结果预览", padding=6)
+        result_frame.pack(fill=BOTH, expand=True)
+        # 结果区自带搜索：支持按点位名/原始数据/解析值/注释过滤，段标题命中则整段显示
+        self._parse_view = self._build_parse_view(result_frame, lambda: self._parse_result)
+        self.parse_tree = self._parse_view['tree']
+
+    def _build_parse_view(self, parent, get_result):
+        """在 parent 里建「搜索栏 + 结果树」，返回可直接 refresh 的视图对象。"""
+        bar = ttk.Frame(parent)
+        bar.pack(fill=X, pady=(0, 4))
+        ttk.Label(bar, text="搜索关键字：").pack(side=LEFT)
+        var = tk.StringVar()
+        entry = ttk.Entry(bar, textvariable=var, width=30)
+        entry.pack(side=LEFT, padx=4)
+        ttk.Button(bar, text="清空", command=lambda: var.set('')).pack(side=LEFT, padx=2)
+        count = ttk.Label(bar, foreground="#0066cc", font=('', 9, 'bold'))
+        count.pack(side=LEFT, padx=10)
+        ttk.Label(bar, foreground="#999",
+                  text="匹配点位名 / 原始数据 / 解析值 / 注释；数据段标题命中则显示整段").pack(side=LEFT)
+
+        tree = self._make_parse_tree(parent)
+        state = {'after': None}
+
+        def refresh():
+            state['after'] = None
+            shown, total = self._fill_parse_tree(tree, get_result(), var.get().strip())
+            if not total:
+                count.config(text="共 0 行")
+            elif var.get().strip():
+                count.config(text=f"命中 {shown} / 共 {total} 行")
+            else:
+                count.config(text=f"共 {total} 行")
+
+        def on_change(*_):
+            if state['after'] is not None:
+                try:
+                    parent.after_cancel(state['after'])
+                except Exception:
+                    pass
+            # 报文里几千行时按键即重建会卡，做 200ms 防抖
+            state['after'] = parent.after(200, refresh)
+
+        var.trace_add('write', on_change)
+        refresh()
+        return {'tree': tree, 'refresh': refresh, 'var': var, 'count': count}
+
+    @staticmethod
+    def _row_search_text(row):
+        return ' '.join(str(row.get(k, '')) for k in ('index', 'name', 'raw', 'value', 'note')).casefold()
+
+    def _make_parse_tree(self, parent):
+        frame = ttk.Frame(parent)
+        frame.pack(fill=BOTH, expand=True)
+        cols = ('序号', '点位 / 字段', '原始数据', '解析值', '注释')
+        sb_y = ttk.Scrollbar(frame, orient="vertical")
+        sb_x = ttk.Scrollbar(frame, orient="horizontal")
+        tree = ttk.Treeview(frame, columns=cols, show='tree headings',
+                            yscrollcommand=sb_y.set, xscrollcommand=sb_x.set)
+        tree.heading('#0', text='')
+        tree.column('#0', width=34, stretch=False)
+        for col, width, stretch in (('序号', 70, False), ('点位 / 字段', 320, False),
+                                    ('原始数据', 190, False), ('解析值', 230, False),
+                                    ('注释', 460, True)):
+            tree.heading(col, text=col)
+            tree.column(col, width=width, anchor='w', stretch=stretch)
+        tree.tag_configure('section', background='#eef4ff', font=('', 9, 'bold'))
+        tree.tag_configure('warn', foreground='#b35c00')
+        sb_y.config(command=tree.yview)
+        sb_x.config(command=tree.xview)
+        sb_y.pack(side=RIGHT, fill=Y)
+        sb_x.pack(side=BOTTOM, fill=X)
+        tree.pack(side=LEFT, fill=BOTH, expand=True)
+        return tree
+
+    def _fill_parse_tree(self, tree, result, keyword=''):
+        """渲染解析结果；keyword 非空时只留命中的行，返回 (命中行数, 总行数)。"""
+        for item in tree.get_children():
+            tree.delete(item)
+        if not result:
+            return 0, 0
+
+        kw = (keyword or '').strip().casefold()
+        total = sum(len(s['rows']) for s in result['sections'])
+        shown = 0
+        for sec in result['sections']:
+            rows = sec['rows']
+            title_hit = bool(kw) and kw in sec['title'].casefold()
+            if kw and not title_hit:
+                rows = [r for r in rows if kw in self._row_search_text(r)]
+            if not rows:
+                continue
+            label = sec['title']
+            note = sec['note']
+            if title_hit:
+                note += '（数据段标题命中，显示整段）' if note else '数据段标题命中，显示整段'
+            elif kw:
+                label += f'　（命中 {len(rows)} 条）'
+            node = tree.insert('', 'end', text='▸', open=True, tags=('section',),
+                               values=('', label, '', '', note))
+            for row in rows:
+                tree.insert(node, 'end', text='',
+                            values=(row['index'], row['name'], row['raw'],
+                                    row['value'], row['note']))
+            shown += len(rows)
+
+        if kw and not shown:
+            # 空树容易让人以为没解析出来，明确告诉是“搜不到”
+            tree.insert('', 'end', text='', tags=('section',),
+                        values=('', '未找到匹配内容', '',
+                                f'关键字：{keyword.strip()}',
+                                '试试更短的关键字，或点“清空”恢复全部'))
+        return shown, total
+
+    def select_parse_file(self):
+        path = filedialog.askopenfilename(
+            title="选择用于解析报文的点表文件",
+            filetypes=[("点表文本", "*.txt"), ("所有文件", "*.*")])
+        if not path:
+            return
+        try:
+            lines = self._read_exact_file(path)
+        except Exception as e:
+            self._log(f"读取点表失败：{e}")
+            messagebox.showerror("读取失败", f"读取点表文件失败：\n{e}")
+            return
+        self._load_parse_table(path, lines)
+
+    def use_displayed_file_for_parse(self):
+        ctx = getattr(self, '_displayed_context', None)
+        if not ctx:
+            messagebox.showinfo("提示", "左侧还没有已解析的文件，请先“解析并展示”或直接选择点表文件。")
+            return
+        self._load_parse_table(ctx['path'], ctx.get('lines') or [])
+
+    def _load_parse_table(self, path, lines):
+        if not lines:
+            messagebox.showerror("文件无效", f"该文件没有可用的点表内容：\n{path}")
+            return
+        protocol = detect_protocol_from_lines(lines)
+        self._parse_lines = lines
+        self._parse_protocol = protocol
+        self.parse_file_display.set(f"{os.path.basename(path)}（{len(lines)} 行）")
+        self.parse_protocol.set(protocol)
+        power = parse_power_data(lines)
+        ups = parse_ups_bat_data(lines)
+        self.parse_table_summary.set(
+            f"模拟量 {len(collect_all_analogs(power, ups))} 个 / "
+            f"告警量 {len(collect_all_alarms(power, ups))} 个 / "
+            f"模块 {len(power['modules'])} 种 / UPS {len(ups['ups'])} 台 / "
+            f"BAT {len(ups['bat'])} 台")
+        # 换点表后旧的解析结果不再有效，直接清掉（搜索框保留，方便对新结果继续搜）
+        self._parse_result = None
+        if getattr(self, '_parse_view', None):
+            self._parse_view['refresh']()
+        self._log(f"报文解析：已加载点表 {os.path.basename(path)}，识别协议 {protocol}")
+
+    def do_parse_message(self):
+        if not self._parse_lines:
+            messagebox.showwarning("缺少点表", "请先完成第①步：选择点表文件（或沿用左侧当前文件）。")
+            return
+        text = self.parse_input_text.get('1.0', tk.END).strip()
+        if not text:
+            messagebox.showwarning("缺少报文", "请先完成第③步：把报文的十六进制内容粘贴进来。")
+            return
+        try:
+            result = parse_report_message(self._parse_lines, self._parse_protocol, text, self.func)
+        except Exception as e:
+            self._log(f"报文解析失败：{e}")
+            messagebox.showerror("解析失败", str(e))
+            return
+        self._parse_result = result
+        if getattr(self, '_parse_view', None):
+            self._parse_view['refresh']()
+        if result.get('truncated'):
+            self._log(f"报文解析未完成：{result['parse_error']}（已解析 {result['summary']['points']} 行）")
+        else:
+            self._log(f"报文解析成功：{result['msg_type_name']}，{result['byte_len']} 字节，"
+                      f"{result['summary']['points']} 行明细，CRC "
+                      f"{'通过' if result['crc_ok'] else '不通过'}")
+        self._show_parse_success(result)
+
+    def _show_parse_success(self, result):
+        ok = not result.get('truncated')
+        win = tk.Toplevel(self.root)
+        self.apply_window_icon(win)
+        win.title("解析结果" if ok else "解析未完成")
+        win.transient(self.root)
+        win.resizable(False, False)
+
+        body = ttk.Frame(win, padding=20)
+        body.pack(fill=BOTH, expand=True)
+        ttk.Label(body, text="✔ 解析成功！" if ok else "⚠ 解析未完成",
+                  font=("", 15, "bold"),
+                  foreground="#0b7a0b" if ok else "#b35c00").pack(anchor=W)
+        summary = result['summary']
+        info = (f"协议 {result['protocol']}　报文类型 {result['msg_type_name']}"
+                f"（0x{result['msg_type']:02X}）\n"
+                f"报文长度 {result['byte_len']} 字节　CRC "
+                f"{'通过' if result['crc_ok'] else '不通过'}\n"
+                f"共 {summary['sections']} 个数据段、{summary['points']} 行明细，"
+                f"其中标记为报警的点位 {summary['alarm_on']} 个")
+        ttk.Label(body, text=info, justify=LEFT).pack(anchor=W, pady=(12, 6))
+        if result.get('parse_error'):
+            ttk.Label(body, foreground="#b35c00", wraplength=460, justify=LEFT,
+                      text=f"中断原因：{result['parse_error']}").pack(anchor=W)
+        elif result['warnings']:
+            ttk.Label(body, foreground="#b35c00",
+                      text=f"⚠ 有 {len(result['warnings'])} 条提示，详见“查看解析内容”的“提示”页").pack(anchor=W)
+
+        btns = ttk.Frame(body)
+        btns.pack(fill=X, pady=(18, 0))
+        ttk.Button(btns, text="查看解析内容",
+                   command=lambda: (win.destroy(), self._open_parse_window())).pack(side=LEFT)
+        ttk.Button(btns, text="关闭", command=win.destroy).pack(side=LEFT, padx=8)
+
+        win.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - win.winfo_width()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - win.winfo_height()) // 3
+        win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        win.grab_set()
+
+    def _open_parse_window(self):
+        result = getattr(self, '_parse_result', None)
+        if not result:
+            return
+        win = tk.Toplevel(self.root)
+        self.apply_window_icon(win)
+        win.title(f"报文解析结果 - {result['protocol']} / {result['msg_type_name']}")
+        win.geometry("1200x740")
+        win.minsize(900, 520)
+
+        nb = ttk.Notebook(win)
+        nb.pack(fill=BOTH, expand=True, padx=8, pady=8)
+
+        page1 = ttk.Frame(nb, padding=6)
+        nb.add(page1, text=f"点位明细（{result['summary']['points']} 行）")
+        # 弹窗里也带搜索，绑定的是本次解析结果
+        self._build_parse_view(page1, lambda r=result: r)
+
+        page2 = ttk.Frame(nb, padding=8)
+        nb.add(page2, text=f"帧结构（{len(result['header'])} 个字段）")
+        cols = ('字段', '偏移', '长度', '原始值', '解析值', '说明')
+        frame2 = ttk.Frame(page2)
+        frame2.pack(fill=BOTH, expand=True)
+        sb_y = ttk.Scrollbar(frame2, orient="vertical")
+        sb_x = ttk.Scrollbar(frame2, orient="horizontal")
+        tree2 = ttk.Treeview(frame2, columns=cols, show='headings',
+                             yscrollcommand=sb_y.set, xscrollcommand=sb_x.set)
+        for col, width in zip(cols, (170, 70, 60, 130, 190, 520)):
+            tree2.heading(col, text=col)
+            tree2.column(col, width=width, anchor='w', stretch=(col == '说明'))
+        sb_y.config(command=tree2.yview)
+        sb_x.config(command=tree2.xview)
+        sb_y.pack(side=RIGHT, fill=Y)
+        sb_x.pack(side=BOTTOM, fill=X)
+        tree2.pack(side=LEFT, fill=BOTH, expand=True)
+        for row in result['header']:
+            tree2.insert('', 'end', values=row)
+
+        page3 = ttk.Frame(nb)
+        nb.add(page3, text="原始报文")
+        text3 = scrolledtext.ScrolledText(page3, font=("Consolas", 9), wrap=tk.NONE)
+        text3.pack(fill=BOTH, expand=True)
+        text3.insert(tk.END, f"/* 共 {result['byte_len']} 字节 */\n")
+        text3.insert(tk.END, format_hex_dump(result['raw']) + "\n\n")
+        text3.insert(tk.END, "/* 单行十六进制 */\n" + result['raw_hex'] + "\n")
+
+        if result['warnings']:
+            page4 = ttk.Frame(nb)
+            nb.add(page4, text=f"提示（{len(result['warnings'])}）")
+            text4 = scrolledtext.ScrolledText(page4, font=("", 10), wrap=tk.WORD)
+            text4.pack(fill=BOTH, expand=True)
+            for i, msg in enumerate(result['warnings'], 1):
+                text4.insert(tk.END, f"{i}. {msg}\n")
+
+        bottom = ttk.Frame(win)
+        bottom.pack(fill=X, padx=8, pady=(0, 8))
+        ttk.Label(bottom, foreground="#666",
+                  text=f"点表识别协议：{result['protocol']}　帧内 Message Type："
+                       f"0x{result['msg_type']:02X}（{result['msg_type_name']}）　"
+                       f"声明长度 {result['declared']} 字节 / 实际 {result['byte_len']} 字节").pack(side=LEFT)
+        ttk.Button(bottom, text="关闭", command=win.destroy).pack(side=RIGHT)
 
     # -------------------- 事件 --------------------
     def select_files(self):
@@ -2361,6 +3094,13 @@ class PointTableApp:
         self.root.destroy()
 
 
+def _log_dir():
+    """日志写在 exe（或脚本）同目录，不依赖双击启动时的工作目录。"""
+    if getattr(sys, 'frozen', False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
 def main():
     try:
         root = tk.Tk()
@@ -2370,11 +3110,20 @@ def main():
         root.protocol("WM_DELETE_WINDOW", app.on_close)
         root.mainloop()
     except Exception:
-        with open("error.log", "w", encoding="utf-8") as f:
-            traceback.print_exc(file=f)
+        log_path = os.path.join(_log_dir(), "error.log")
+        try:
+            with open(log_path, "w", encoding="utf-8") as f:
+                traceback.print_exc(file=f)
+        except Exception:
+            log_path = "error.log"
+            try:
+                with open(log_path, "w", encoding="utf-8") as f:
+                    traceback.print_exc(file=f)
+            except Exception:
+                pass
         try:
             import tkinter.messagebox as msgbox
-            msgbox.showerror("程序启动失败", "请查看 error.log 获取详细信息")
+            msgbox.showerror("程序启动失败", f"请查看 {log_path} 获取详细信息")
         except Exception:
             pass
         sys.exit(1)

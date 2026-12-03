@@ -851,6 +851,91 @@ def hex_preview(payload: bytes, limit: int = 256) -> str:
     return shown
 
 
+# ============================================================
+# 进制 / 时间转换（①配置区“进制转换”面板用）
+# ============================================================
+
+CONV_TIME_FMT = "%Y-%m-%d %H:%M:%S"
+CONV_TIME_FMTS = (
+    "%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S",
+    "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M",
+    "%Y%m%d%H%M%S", "%Y-%m-%d", "%Y/%m/%d",
+)
+CONV_MAX_TIME = 253402300799        # 9999-12-31 23:59:59
+
+
+def conv_parse_int(text, base):
+    """2/10/16 进制文本 → 整数。允许空格、下划线、逗号、0x/0b 前缀与正负号。"""
+    s = (text or "").strip().replace(" ", "").replace("_", "")
+    s = s.replace(",", "").replace("，", "")
+    neg = False
+    if s[:1] in ("+", "-"):
+        neg = s[0] == "-"
+        s = s[1:]
+    low = s.lower()
+    if base == 16 and low.startswith("0x"):
+        s = s[2:]
+    elif base == 2 and low.startswith("0b"):
+        s = s[2:]
+    if not s:
+        raise ValueError("内容为空")
+    try:
+        v = int(s, base)
+    except ValueError:
+        name = {2: "2进制", 10: "10进制", 16: "16进制"}[base]
+        raise ValueError(f"不是有效的{name}数：{text.strip()}")
+    return -v if neg else v
+
+
+def conv_format_int(value, base):
+    if base == 16:
+        return conv_format_hex(value)
+    if base == 2:
+        return ("-" if value < 0 else "") + format(abs(value), "b")
+    return str(value)
+
+
+def conv_format_hex(value):
+    """按字节分组的大写十六进制，如 6A DB 23 E4（值不变，只影响显示）。"""
+    h = format(abs(value), "X")
+    if len(h) % 2:
+        h = "0" + h
+    body = " ".join(h[i:i + 2] for i in range(0, len(h), 2))
+    return ("-" if value < 0 else "") + body
+
+
+def conv_format_time(value):
+    """秒级时间戳 → '2026-12-02 09:39:27'（本机时区）；超出范围返回空串。"""
+    if value < 0 or value > CONV_MAX_TIME:
+        return ""
+    try:
+        return time.strftime(CONV_TIME_FMT, time.localtime(value))
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
+def conv_parse_time(text):
+    """'2026-12-02 09:39:27' 这类文本（或纯数字时间戳）→ 秒级时间戳。"""
+    s = (text or "").strip()
+    if not s:
+        raise ValueError("内容为空")
+    if s.isdigit() and len(s) >= 9:        # 直接当时间戳
+        return int(s)
+    for fmt in CONV_TIME_FMTS:
+        try:
+            return int(time.mktime(time.strptime(s, fmt)))
+        except ValueError:
+            continue
+    raise ValueError("时间格式无法识别，示例：2026-12-02 09:39:27")
+
+
+def conv_value_bytes(value):
+    """值的字节数（用于提示“4 字节大端”）。"""
+    if value == 0:
+        return 1
+    return max(1, (value.bit_length() + 7) // 8)
+
+
 def parse_hold_seconds(text: str) -> float:
     try:
         v = float((text or "0").strip() or "0")
@@ -2309,6 +2394,134 @@ class App:
             text="提示：<br> 分隔的每一段各自建包、连续发出；L 的顺序级联在所有段之间统一排队。",
             foreground="gray", wraplength=300, justify="left",
         ).pack(fill="x", padx=8, pady=(8, 8))
+
+        self.build_conv(parent)
+
+    # ---------------- 进制转换 ----------------
+
+    def build_conv(self, parent):
+        """① 配置区底部：2 / 10 / 16 进制与格式化时间互转。"""
+        box = ttk.LabelFrame(parent, text="进制转换")
+        box.pack(fill="x", padx=8, pady=(0, 8))
+
+        grid = ttk.Frame(box)
+        grid.pack(fill="x", padx=4, pady=(6, 2))
+        grid.columnconfigure(1, weight=1)
+
+        self._conv_busy = True          # 初始化期间不触发联动
+        self.conv_vars = {
+            "bin": tk.StringVar(), "dec": tk.StringVar(),
+            "hex": tk.StringVar(), "time": tk.StringVar(),
+        }
+        self.conv_entries = {}
+        rows = (("2进制", "bin"), ("10进制", "dec"),
+                ("16进制", "hex"), ("格式化时间", "time"))
+        for i, (label, key) in enumerate(rows):
+            ttk.Label(grid, text=label).grid(row=i, column=0, sticky="w", pady=1)
+            # 2 进制 32 位最长，字号小一号才能一屏显示完
+            ent = ttk.Entry(grid, textvariable=self.conv_vars[key],
+                            font=("Consolas", 7 if key == "bin" else 9))
+            ent.grid(row=i, column=1, sticky="ew", padx=(4, 0), pady=1)
+            enable_entry_undo(ent, self.conv_vars[key])
+            ent.bind("<Return>", lambda e, k=key: self._conv_commit(k))
+            ent.bind("<KP_Enter>", lambda e, k=key: self._conv_commit(k))
+            ent.bind("<FocusOut>", lambda e, k=key: self._conv_commit(k))
+            self.conv_vars[key].trace_add(
+                "write", lambda *a, k=key: self._conv_live(k))
+            self.conv_entries[key] = ent
+
+        ttk.Button(grid, text="现在", width=5,
+                   command=self._conv_now).grid(
+            row=3, column=2, padx=(4, 0))
+
+        self.conv_msg = tk.StringVar(value="")
+        ttk.Label(box, textvariable=self.conv_msg, foreground="gray",
+                  wraplength=250, justify="left").pack(
+            fill="x", padx=8, pady=(0, 6))
+
+        self._conv_busy = False
+        self._conv_now()
+
+    def _conv_parse(self, key):
+        txt = self.conv_vars[key].get().strip()
+        if not txt:
+            return None
+        if key == "time":
+            return conv_parse_time(txt)
+        return conv_parse_int(txt, {"bin": 2, "dec": 10, "hex": 16}[key])
+
+    def _conv_fill(self, value, src):
+        """把 value 写进除 src 以外的三个框。"""
+        self._conv_busy = True
+        try:
+            if src != "bin":
+                self.conv_vars["bin"].set(conv_format_int(value, 2))
+            if src != "dec":
+                self.conv_vars["dec"].set(conv_format_int(value, 10))
+            if src != "hex":
+                self.conv_vars["hex"].set(conv_format_int(value, 16))
+            if src != "time":
+                self.conv_vars["time"].set(conv_format_time(value))
+        finally:
+            self._conv_busy = False
+        self._conv_note(value)
+
+    def _conv_note(self, value):
+        hexs = conv_format_hex(value)
+        if value < 0:
+            self.conv_msg.set(f"{hexs}（负数：时间戳不适用）")
+            return
+        t = conv_format_time(value)
+        if t:
+            self.conv_msg.set(f"{conv_value_bytes(value)} 字节大端：{hexs}")
+        else:
+            self.conv_msg.set(f"{conv_value_bytes(value)} 字节：{hexs}"
+                              "（超出时间范围）")
+
+    def _conv_live(self, key):
+        """边输入边更新另外三格；解析不了就静默等待，不打断输入。"""
+        if getattr(self, "_conv_busy", False):
+            return
+        try:
+            value = self._conv_parse(key)
+        except ValueError:
+            return
+        if value is not None:
+            self._conv_fill(value, key)
+
+    def _conv_commit(self, key):
+        """回车 / 离开输入框：换算一次，并把当前框规范化。"""
+        txt = self.conv_vars[key].get().strip()
+        if not txt:
+            return
+        try:
+            value = self._conv_parse(key)
+        except ValueError as e:
+            self.conv_msg.set(str(e))      # 保留原输入，只提示
+            return
+        if value is None:
+            return
+        self._conv_fill(value, key)
+        self._conv_busy = True
+        try:
+            if key == "time":
+                t = conv_format_time(value)
+                if t:
+                    self.conv_vars["time"].set(t)
+            else:
+                base = {"bin": 2, "dec": 10, "hex": 16}[key]
+                self.conv_vars[key].set(conv_format_int(value, base))
+        finally:
+            self._conv_busy = False
+
+    def _conv_now(self):
+        value = int(time.time())
+        self._conv_fill(value, "time")
+        self._conv_busy = True
+        try:
+            self.conv_vars["time"].set(conv_format_time(value))
+        finally:
+            self._conv_busy = False
 
     def build_area2(self, parent):
         bar = ttk.Frame(parent)
