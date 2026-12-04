@@ -1,14 +1,23 @@
 # -*- coding: utf-8 -*-
 r"""
-UDP / TCP Server 十六进制报文发送工具  v3.3
+UDP / TCP Server / TCP Client 十六进制报文发送工具  v3.3
 
 界面布局（三栏）：
-  Area 1（左）   协议配置：UDP / TCP Server 切换，发送设置与发送按钮
+  Area 1（左）   协议配置：UDP / TCP Server / TCP Client 三选一，发送设置与发送按钮
   Area 2（中上） 报文区域：编辑报文模板
   Area 3（中下） 日志区：发送日志 + TCP Server 收到的数据都在这里
   Area 4（右）   报文模板列表区：读取 exe/脚本同级目录下“报文模板”文件夹（可多级子目录）
 
-v3.3 变更（后续追加 TR 指令）：
+v3.3 变更（后续追加 TR / LT 指令、TCP Client）：
+  TCP Client：① 配置区可选“TCP Client”，填目标 IP/端口（本机 IP/端口可留空或 0 = 系统分配），
+             点“连接”主动连服务器；收到的数据打到日志区，发送与 UDP/TCP Server 同一套按钮。
+  发送按钮：只有“发送”一个按钮——勾选“持续发送”则循环发送（再点变“停止发送”），
+           不勾选则点一次发一包（原来的“发送一次”按钮已去掉）。
+  LT 指令：{} 内列表随机（不参与 L 的顺序级联）——
+             {02 LT(1,2,3)}  每次发包从 1/2/3 里随机取一个
+             {02 LT}         从“编辑 L 列表”的全局列表里随机取
+             {02 LT(1,2,3@5)} 每 5 秒换一个随机值，期间保持不变
+
   日志区新增两个按钮——
     ① 格式化报文：去掉 # 注释与 {} [] 语法，还原成纯十六进制字节流打印到日志（不推进 L/P 计数）；
     TR 指令：{} 内 2 字节及以上字段做“范围变化 + 字节反转”（小端），如 {00 20 TR(0,30)}，
@@ -47,6 +56,9 @@ v3.2 变更：
     {02 L(1,2,3@5,stop)} 按内联列表，走完最后一格后停止发送
     {02 L(1,2,3@5,loop)} 按内联列表循环
     {02 L}            使用“编辑 L 列表”的全局列表 + 全局秒数 + 全局到尽头设置
+    {02 LT(1,2,3)}    列表随机：每次发包从 1/2/3 里随机取（不参与 L 的顺序级联）
+    {02 LT}           列表随机：从“编辑 L 列表”的全局列表里随机取
+    {02 LT(1,2,3@5)}  列表随机，每 5 秒换一个值，期间保持不变
 
   L 顺序（级联，像里程表）：
     {00 L1(0,1,2)} {00 L2(2,3,4)}
@@ -148,6 +160,13 @@ INI_KEY_MAP = {
     "tcp.local_port": ("TCP", "监听端口"),
     "tcp.interval": ("TCP", "发送间隔"),
     "tcp.continuous": ("TCP", "持续发送"),
+
+    "tcpclient.target_ip": ("TCP客户端", "目标IP"),
+    "tcpclient.target_port": ("TCP客户端", "目标端口"),
+    "tcpclient.local_ip": ("TCP客户端", "本机IP"),
+    "tcpclient.local_port": ("TCP客户端", "本机端口"),
+    "tcpclient.interval": ("TCP客户端", "发送间隔"),
+    "tcpclient.continuous": ("TCP客户端", "持续发送"),
 }
 
 
@@ -365,9 +384,10 @@ def read_text_file(path):
 # 报文解析
 # ============================================================
 
-# 指令：T / TR / P / L，L 后面允许跟序号（L1 / L2 …）
+# 指令：T / TR / P / L / LT，L 后面允许跟序号（L1 / L2 …）
 # TR = 范围随机 + 字节反转（小端），必须 2 字节及以上
-INSTR_RE = re.compile(r'([Tt][Rr]|[TtPpLl])(\d*)(?:\(([^)]*)\))?\s*$')
+# LT = 列表随机（内联列表或全局 L 列表），不参与 L 的顺序级联
+INSTR_RE = re.compile(r'([Tt][Rr]|[Ll][Tt]|[TtPpLl])(\d*)(?:\(([^)]*)\))?\s*$')
 
 # 报文里的“区块”起始符：{ 变量区 / [ 时间戳区
 DELIM_RE = re.compile(r"[{\[]")
@@ -578,7 +598,7 @@ def compile_template(template: str, var_offset=0):
                         raise ValueError(
                             f"P 初始值 {init_value} 超出最大值 {args[0]}"
                         )
-            elif instr == "l":
+            elif instr in ("l", "lt"):
                 args = parse_l_args(args_str)
             else:
                 args = None
@@ -695,6 +715,33 @@ def _resolve_l_slots(parts, list_values, list_hold, list_mode):
     return slots, field_slot
 
 
+def _resolve_lt_lists(parts, list_values, list_hold):
+    """LT 字段的候选列表：内联优先，没写括号就用全局 L 列表（含全局保持秒数）。"""
+    out = {}
+    for part in parts:
+        if part[0] != "var" or part[3] != "lt":
+            continue
+        _, _n, idx, _instr, args, _init, _level = part
+        if args is None:
+            if not list_values:
+                raise ValueError("存在 {.. LT} 但全局 L 列表为空，请先编辑 L 列表")
+            vals, hold = tuple(list_values), float(list_hold)
+        else:
+            lv, lh, _lm = args
+            vals = tuple(lv)
+            hold = float(list_hold) if lh is None else float(lh)
+
+        # 编译期就把越界值挑出来，别等随机抽中才报错
+        n = part[1]
+        maxv = (1 << (8 * n)) - 1
+        bad = [v for v in vals if v < 0 or v > maxv]
+        if bad:
+            raise ValueError(
+                f"LT 列表值 {bad[0]} 超出 {n} 字节字段可表示范围 0~{maxv}")
+        out[idx] = (vals, hold)
+    return out
+
+
 def _update_l_positions(slots, counters):
     """
     按“里程表”推进：排好序后越靠后的槽位变化越快。
@@ -743,8 +790,10 @@ def _update_l_positions(slots, counters):
         counters["l_tick"] = tick + 1
 
 
-def _build_segment(parts, counters, slots, field_slot, t_range, dry=False):
+def _build_segment(parts, counters, slots, field_slot, t_range, dry=False,
+                   lt_lists=None):
     out = bytearray()
+    lt_lists = lt_lists or {}
 
     for part in parts:
         kind = part[0]
@@ -804,6 +853,30 @@ def _build_segment(parts, counters, slots, field_slot, t_range, dry=False):
                     )
                 out.extend(v.to_bytes(n, "big"))
 
+            elif instr == "lt":
+                vals, hold = lt_lists[idx]
+                if not vals:
+                    raise ValueError("LT 候选列表为空")
+                if dry:                       # 格式化预览：取模板里的初始值
+                    v = init_value if init_value in vals else vals[0]
+                elif hold > 0:
+                    # 带秒数时，同一个时间片内保持同一个随机值
+                    slot = int(time.time() // hold)
+                    key = f"lt_{idx}"
+                    st = counters.get(key)
+                    if isinstance(st, tuple) and st[0] == slot:
+                        v = st[1]
+                    else:
+                        v = random.choice(vals)
+                        counters[key] = (slot, v)
+                else:
+                    v = random.choice(vals)
+                if v < 0 or v > maxv:
+                    raise ValueError(
+                        f"LT 列表值 {v} 超出 {n} 字节字段可表示范围 0~{maxv}"
+                    )
+                out.extend(v.to_bytes(n, "big"))
+
         elif kind == "ts":
             _, n, reverse, offset_hours = part
             if n == 4:
@@ -830,10 +903,12 @@ def build_payloads(segments, counters, list_values=None, list_hold=0,
     """
     flat = [p for parts in segments for p in parts]
     slots, field_slot = _resolve_l_slots(flat, list_values or [], list_hold, list_mode)
+    lt_lists = _resolve_lt_lists(flat, list_values or [], list_hold)
     if slots:
         _update_l_positions(slots, counters)
 
-    return [_build_segment(parts, counters, slots, field_slot, t_range, dry)
+    return [_build_segment(parts, counters, slots, field_slot, t_range, dry,
+                           lt_lists)
             for parts in segments]
 
 
@@ -2089,7 +2164,7 @@ class App:
         self._dlg_t_range = None
 
         # 协议运行态
-        self.counters = {"udp": {}, "tcp": {}}
+        self.counters = {"udp": {}, "tcp": {}, "tcpclient": {}}
         self.udp_thread = None
         self.udp_stop = threading.Event()
         self.sent_count = 0
@@ -2103,6 +2178,15 @@ class App:
         self.tcp_thread = None
         self.tcp_stop = threading.Event()
         self.tcp_sent = 0
+
+        # TCP Client（主动连接服务器）
+        self.tc_cli_sock = None
+        self.tc_cli_recv_thread = None
+        self.tc_cli_stop = threading.Event()        # 连接级：断开时置位
+        self.tc_cli_thread = None
+        self.tc_cli_send_stop = threading.Event()   # 发送级：停止发送时置位
+        self.tc_cli_sent = 0
+        self._tc_cli_closing = False
 
         self.ui_queue = queue.Queue()
         self._poll_after_id = None
@@ -2136,6 +2220,15 @@ class App:
         self.var_client = tk.StringVar()
         self.tcp_status_var = tk.StringVar(value="未连接")
         self.btn_conn_text = tk.StringVar(value="连接")
+
+        self.var_tc_cli_ip = tk.StringVar(value="127.0.0.1")
+        self.var_tc_cli_port = tk.StringVar(value="9000")
+        self.var_tc_cli_local_ip = tk.StringVar(value="")
+        self.var_tc_cli_local_port = tk.StringVar(value="0")
+        self.var_tc_cli_interval = tk.StringVar(value="1000")
+        self.var_tc_cli_continuous = tk.BooleanVar(value=False)
+        self.tc_cli_status_var = tk.StringVar(value="未连接")
+        self.btn_tc_cli_text = tk.StringVar(value="连接")
 
         self.build_ui()
         self.load_config()
@@ -2304,7 +2397,12 @@ class App:
                         command=self._on_proto_change).pack(side="left")
         ttk.Radiobutton(proto_row, text="TCP Server", value="tcp",
                         variable=self.var_proto,
-                        command=self._on_proto_change).pack(side="left", padx=(12, 0))
+                        command=self._on_proto_change).pack(
+            side="left", padx=(6, 0))
+        ttk.Radiobutton(proto_row, text="TCP Client", value="tcpclient",
+                        variable=self.var_proto,
+                        command=self._on_proto_change).pack(
+            side="left", padx=(6, 0))
 
         self.proto_holder = ttk.Frame(parent)
         self.proto_holder.pack(fill="x", padx=8)
@@ -2367,6 +2465,42 @@ class App:
             row=6, column=0, columnspan=2, sticky="w", pady=(4, 0))
         g2.columnconfigure(1, weight=1)
 
+        # --- TCP Client 配置 ---
+        self.tc_cli_frame = ttk.Frame(self.proto_holder)
+        g3 = self.tc_cli_frame
+        ttk.Label(g3, text="目标 IP").grid(row=0, column=0, sticky="w", pady=3)
+        self._entry(g3, self.var_tc_cli_ip, width=16).grid(
+            row=0, column=1, sticky="ew", padx=(4, 0), pady=3)
+        ttk.Label(g3, text="目标端口").grid(row=1, column=0, sticky="w", pady=3)
+        self._entry(g3, self.var_tc_cli_port, width=16).grid(
+            row=1, column=1, sticky="ew", padx=(4, 0), pady=3)
+
+        ttk.Label(g3, text="本机 IP").grid(row=2, column=0, sticky="w", pady=3)
+        self._entry(g3, self.var_tc_cli_local_ip, width=16).grid(
+            row=2, column=1, sticky="ew", padx=(4, 0), pady=3)
+        ttk.Label(g3, text="本机端口").grid(row=3, column=0, sticky="w", pady=3)
+        self._entry(g3, self.var_tc_cli_local_port, width=16).grid(
+            row=3, column=1, sticky="ew", padx=(4, 0), pady=3)
+
+        row_conn = ttk.Frame(g3)
+        row_conn.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        self.btn_tc_cli = ttk.Button(row_conn, textvariable=self.btn_tc_cli_text,
+                                     width=10, command=self.on_button_client_conn)
+        self.btn_tc_cli.pack(side="left")
+        ttk.Label(row_conn, textvariable=self.tc_cli_status_var).pack(
+            side="left", padx=(8, 0))
+
+        ttk.Label(g3, text="发送间隔(ms)").grid(row=5, column=0, sticky="w", pady=3)
+        self._entry(g3, self.var_tc_cli_interval, width=16).grid(
+            row=5, column=1, sticky="ew", padx=(4, 0), pady=3)
+        ttk.Checkbutton(g3, text="持续发送",
+                        variable=self.var_tc_cli_continuous).grid(
+            row=6, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        ttk.Label(g3, text="本机 IP / 端口留空或 0 表示由系统分配",
+                  foreground="gray", wraplength=220, justify="left").grid(
+            row=7, column=0, columnspan=2, sticky="w", pady=(2, 0))
+        g3.columnconfigure(1, weight=1)
+
         # --- 共享：T/L 与发送 ---
         ttk.Separator(parent, orient="horizontal").pack(fill="x", padx=8, pady=10)
 
@@ -2379,12 +2513,9 @@ class App:
 
         send_row = ttk.Frame(parent)
         send_row.pack(fill="x", padx=8, pady=(8, 0))
-        self.btn_send = ttk.Button(send_row, text="发送", width=10,
+        self.btn_send = ttk.Button(send_row, text="发送", width=12,
                                    command=self.on_send)
         self.btn_send.pack(side="left")
-        self.btn_send_once = ttk.Button(send_row, text="发送一次", width=10,
-                                        command=self.on_send_once)
-        self.btn_send_once.pack(side="left", padx=6)
 
         ttk.Label(parent, textvariable=self.status_var, foreground="#0D47A1",
                   wraplength=300, justify="left").pack(fill="x", padx=8, pady=(8, 0))
@@ -2993,25 +3124,27 @@ class App:
     # ---------------- 协议切换 ----------------
 
     def _on_proto_change(self):
-        if self.var_proto.get() == "udp":
-            self.tcp_frame.grid_remove()
-            self.udp_frame.grid(row=0, column=0, sticky="ew")
-        else:
-            self.udp_frame.grid_remove()
-            self.tcp_frame.grid(row=0, column=0, sticky="ew")
+        frames = {"udp": self.udp_frame, "tcp": self.tcp_frame,
+                  "tcpclient": self.tc_cli_frame}
+        for frame in frames.values():
+            frame.grid_remove()
+        frames.get(self.var_proto.get(), self.udp_frame).grid(
+            row=0, column=0, sticky="ew")
         self._refresh_send_buttons()
 
     def _refresh_send_buttons(self):
-        if self.var_proto.get() == "udp":
+        proto = self.var_proto.get()
+        if proto == "udp":
             running = self.udp_thread is not None and self.udp_thread.is_alive()
-        else:
+        elif proto == "tcp":
             running = self.tcp_thread is not None and self.tcp_thread.is_alive()
+        else:
+            running = (self.tc_cli_thread is not None
+                       and self.tc_cli_thread.is_alive())
         if running:
             self.btn_send.config(text="停止发送")
-            self.btn_send_once.config(state="disabled")
         else:
             self.btn_send.config(text="发送", state="normal")
-            self.btn_send_once.config(state="normal")
 
     # ---------------- T 范围 / L 列表 ----------------
 
@@ -3061,16 +3194,19 @@ class App:
         self.autosave()
 
     def reset_l_counters(self):
-        for d in (self.counters["udp"], self.counters["tcp"]):
-            for k in [k for k in d if k.startswith("l_")]:
+        for d in self.counters.values():
+            for k in [k for k in d if k.startswith(("l_", "lt_"))]:
                 del d[k]
 
     # ---------------- 发送公共 ----------------
 
     def _current_conf(self):
-        if self.var_proto.get() == "udp":
+        proto = self.var_proto.get()
+        if proto == "udp":
             return (self.var_udp_interval.get(), self.var_udp_continuous.get())
-        return (self.var_tcp_interval.get(), self.var_tcp_continuous.get())
+        if proto == "tcp":
+            return (self.var_tcp_interval.get(), self.var_tcp_continuous.get())
+        return (self.var_tc_cli_interval.get(), self.var_tc_cli_continuous.get())
 
     def _parse_interval(self, text):
         try:
@@ -3086,16 +3222,13 @@ class App:
         return segments, list_hold, continuous
 
     def on_send(self):
-        if self.var_proto.get() == "udp":
+        proto = self.var_proto.get()
+        if proto == "udp":
             self.udp_send()
-        else:
+        elif proto == "tcp":
             self.tcp_send()
-
-    def on_send_once(self):
-        if self.var_proto.get() == "udp":
-            self.udp_send_once()
         else:
-            self.tcp_send_once()
+            self.tc_cli_send()
 
     # ---------------- UDP ----------------
 
@@ -3137,7 +3270,6 @@ class App:
             if continuous:
                 self.reset_l_counters()
                 self.btn_send.config(text="停止发送")
-                self.btn_send_once.config(state="disabled")
                 self.udp_thread = threading.Thread(
                     target=self.udp_loop,
                     args=(segments, local_ip, local_port, target_ip,
@@ -3174,40 +3306,6 @@ class App:
         except Exception as e:
             self.udp_stop.set()
             self._refresh_send_buttons()
-            messagebox.showerror("错误", str(e))
-
-    def udp_send_once(self):
-        if self.udp_thread is not None and self.udp_thread.is_alive():
-            messagebox.showwarning("提示", "持续发送中，请先停止再使用“发送一次”")
-            return
-        try:
-            local_ip, local_port, target_ip, target_port, _iv = self.get_udp_conf()
-            segments, list_hold, _cont = self._prepare_send()
-            try:
-                payloads = build_payloads(
-                    segments, self.counters["udp"], self.list_values,
-                    list_hold, self.t_range, self.list_mode)
-            except SequenceFinished as e:
-                self.reset_l_counters()
-                self.log(f"{e}；已重置，下次发送从第一个组合开始")
-                messagebox.showinfo(
-                    "列表已走完",
-                    f"{e}\n已重置，下次发送会从第一个组合重新开始。",
-                    parent=self.root)
-                return
-
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            try:
-                sock.bind((local_ip, local_port))
-                for i, p in enumerate(payloads, 1):
-                    sock.sendto(p, (target_ip, target_port))
-                    self.log(f"[单次 {i}/{len(payloads)}] {len(p)} 字节: "
-                             f"{hex_preview(p)}")
-            finally:
-                sock.close()
-            self.status_var.set(
-                f"已单次发送 {len(payloads)} 包（{len(segments)} 段报文）")
-        except Exception as e:
             messagebox.showerror("错误", str(e))
 
     def udp_loop(self, segments, local_ip, local_port, target_ip,
@@ -3447,7 +3545,6 @@ class App:
             if continuous:
                 self.reset_l_counters()
                 self.btn_send.config(text="停止发送")
-                self.btn_send_once.config(state="disabled")
                 self.tcp_thread = threading.Thread(
                     target=self.tcp_loop,
                     args=(segments, cid, interval, list_hold),
@@ -3483,44 +3580,6 @@ class App:
         except Exception as e:
             self.tcp_stop.set()
             self._refresh_send_buttons()
-            messagebox.showerror("发送失败", str(e))
-
-    def tcp_send_once(self):
-        if self.tcp_thread is not None and self.tcp_thread.is_alive():
-            messagebox.showwarning("提示", "持续发送中，请先停止再使用“发送一次”")
-            return
-
-        cid = self._selected_cid()
-        if cid is None:
-            return
-
-        try:
-            segments, list_hold, _cont = self._prepare_send()
-            try:
-                payloads = build_payloads(
-                    segments, self.counters["tcp"], self.list_values,
-                    list_hold, self.t_range, self.list_mode)
-            except SequenceFinished as e:
-                self.reset_l_counters()
-                self.log(f"[系统] {e}；已重置，下次发送从第一个组合开始")
-                messagebox.showinfo(
-                    "列表已走完",
-                    f"{e}\n已重置，下次发送会从第一个组合重新开始。",
-                    parent=self.root)
-                return
-
-            with self.client_lock:
-                info = self.clients.get(cid)
-            if info is None:
-                raise RuntimeError("客户端已断开")
-            for i, p in enumerate(payloads, 1):
-                info["conn"].sendall(p)
-                addr = info["addr"]
-                self.log(f"发(单次) #{cid} {addr[0]}:{addr[1]} "
-                         f"[{i}/{len(payloads)}] ({len(p)}B): {hex_preview(p)}")
-            self.status_var.set(
-                f"已单次发送 {len(payloads)} 包（{len(segments)} 段报文）")
-        except Exception as e:
             messagebox.showerror("发送失败", str(e))
 
     def tcp_loop(self, segments, cid, interval, list_hold):
@@ -3577,6 +3636,220 @@ class App:
             self.status_var.set(f"列表已走完，共发送 {self.tcp_sent} 包（已停止）")
         else:
             self.status_var.set(f"已停止，共发送 {self.tcp_sent} 包")
+
+    # ---------------- TCP Client ----------------
+
+    def on_button_client_conn(self):
+        if self.tc_cli_sock is not None:
+            self.disconnect_client()
+        else:
+            self.connect_client()
+
+    def connect_client(self):
+        ip = self.var_tc_cli_ip.get().strip()
+        if not ip:
+            messagebox.showerror("错误", "目标 IP 不能为空")
+            return
+        try:
+            port = int(self.var_tc_cli_port.get().strip())
+        except ValueError:
+            messagebox.showerror("错误", "目标端口必须是整数")
+            return
+        if not 0 < port <= 65535:
+            messagebox.showerror("错误", "目标端口范围 1~65535")
+            return
+
+        local_ip = self.var_tc_cli_local_ip.get().strip()
+        try:
+            local_port = int(self.var_tc_cli_local_port.get().strip() or "0")
+        except ValueError:
+            messagebox.showerror("错误", "本机端口必须是整数")
+            return
+        if not 0 <= local_port <= 65535:
+            messagebox.showerror("错误", "本机端口范围 0~65535")
+            return
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(5)
+            if local_ip or local_port:          # 需要固定源端口时才绑定
+                sock.bind((local_ip or "0.0.0.0", local_port))
+            sock.connect((ip, port))
+            sock.settimeout(None)
+        except Exception as e:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            messagebox.showerror("连接失败", f"{ip}:{port}\n{e}")
+            self.log(f"[系统] 连接 {ip}:{port} 失败: {e}")
+            return
+
+        self.tc_cli_sock = sock
+        self._tc_cli_closing = False
+        self.tc_cli_stop.clear()
+        self.tc_cli_send_stop.clear()
+        self.btn_tc_cli_text.set("断开")
+        self.tc_cli_status_var.set(f"已连接 {ip}:{port}")
+        self.log(f"[系统] TCP Client 已连接 {ip}:{port}")
+        self.tc_cli_recv_thread = threading.Thread(
+            target=self.tc_cli_recv_loop, args=(sock,), daemon=True)
+        self.tc_cli_recv_thread.start()
+        self._refresh_send_buttons()
+
+    def tc_cli_recv_loop(self, sock):
+        while not self.tc_cli_stop.is_set():
+            try:
+                data = sock.recv(65535)
+            except OSError:
+                break
+            except Exception:
+                break
+            if not data:
+                break
+            self.ui_call(self.log, f"收 {len(data)}B: {hex_preview(data)}")
+        self.ui_call(self.on_client_remote_closed)
+
+    def on_client_remote_closed(self):
+        if self._tc_cli_closing or self.tc_cli_sock is None:
+            return
+        self.disconnect_client(quiet=True, remote=True)
+
+    def disconnect_client(self, quiet=False, remote=False):
+        self._tc_cli_closing = True
+        self.tc_cli_stop.set()
+        self.tc_cli_send_stop.set()
+        sock = self.tc_cli_sock
+        self.tc_cli_sock = None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
+        self.btn_tc_cli_text.set("连接")
+        self.tc_cli_status_var.set("对端已断开" if remote else "未连接")
+        if remote:
+            self.log("[系统] 对端已断开连接")
+            self.status_var.set("TCP Client：对端已断开")
+        elif not quiet:
+            self.log("[系统] 已断开 TCP Client 连接")
+        self._tc_cli_closing = False
+        self._refresh_send_buttons()
+
+    def _tc_cli_ready(self):
+        if self.tc_cli_sock is None:
+            messagebox.showwarning("提示", "请先点“连接”建立 TCP 连接")
+            return False
+        return True
+
+    def tc_cli_send(self):
+        if self.tc_cli_thread is not None and self.tc_cli_thread.is_alive():
+            self.tc_cli_send_stop.set()
+            self.btn_send.config(state="disabled", text="停止中...")
+            return
+        if not self._tc_cli_ready():
+            return
+
+        try:
+            segments, list_hold, continuous = self._prepare_send()
+            interval = self._parse_interval(self.var_tc_cli_interval.get())
+            self.tc_cli_sent = 0
+            self.tc_cli_send_stop.clear()
+
+            if continuous:
+                self.reset_l_counters()
+                self.btn_send.config(text="停止发送")
+                self.tc_cli_thread = threading.Thread(
+                    target=self.tc_cli_loop,
+                    args=(segments, interval, list_hold), daemon=True)
+                self.tc_cli_thread.start()
+            else:
+                try:
+                    payloads = build_payloads(
+                        segments, self.counters["tcpclient"], self.list_values,
+                        list_hold, self.t_range, self.list_mode)
+                except SequenceFinished as e:
+                    self.reset_l_counters()
+                    self.log(f"[系统] {e}；已重置，下次发送从第一个组合开始")
+                    messagebox.showinfo(
+                        "列表已走完",
+                        f"{e}\n已重置，下次发送会从第一个组合重新开始。",
+                        parent=self.root)
+                    self.status_var.set("L 列表已走完")
+                    return
+
+                sock = self.tc_cli_sock
+                if sock is None:
+                    raise RuntimeError("连接已断开")
+                for i, p in enumerate(payloads, 1):
+                    sock.sendall(p)
+                    self.log(f"发 [{i}/{len(payloads)}] ({len(p)}B): "
+                             f"{hex_preview(p)}")
+                self.tc_cli_sent = len(payloads)
+                self.status_var.set(
+                    f"已发送 {len(payloads)} 包（{len(segments)} 段报文）")
+        except Exception as e:
+            self.tc_cli_send_stop.set()
+            self._refresh_send_buttons()
+            messagebox.showerror("发送失败", str(e))
+
+    def tc_cli_loop(self, segments, interval, list_hold):
+        seq_done = False
+        cycle = 0
+        while not self.tc_cli_send_stop.is_set():
+            sock = self.tc_cli_sock
+            if sock is None:
+                self.ui_call(self.log, "[系统] 连接已断开，停止持续发送")
+                break
+            try:
+                try:
+                    payloads = build_payloads(
+                        segments, self.counters["tcpclient"], self.list_values,
+                        list_hold, self.t_range, self.list_mode)
+                except SequenceFinished as e:
+                    seq_done = True
+                    msg = str(e)
+                    self.ui_call(self.log, f"[系统] {msg}")
+                    break
+                except Exception as e:
+                    msg = str(e)
+                    self.ui_call(self.log, f"[系统] 发送中止：{msg}")
+                    self.ui_call(lambda msg=msg: messagebox.showerror(
+                        "发送中止", msg, parent=self.root))
+                    break
+
+                cycle += 1
+                for i, p in enumerate(payloads, 1):
+                    sock.sendall(p)
+                    self.tc_cli_sent += 1
+                    if cycle == 1:          # 只打第一轮，避免刷屏
+                        ln = len(p)
+                        hs = hex_preview(p)
+                        self.ui_call(
+                            self.log,
+                            f"发 [{i}/{len(payloads)}] ({ln}B): {hs}")
+                cnt = self.tc_cli_sent
+                self.ui_call(
+                    self.status_var.set,
+                    f"持续发送中：已发送 {cnt} 包（每轮 {len(payloads)} 段）")
+            except Exception as e:
+                self.ui_call(self.log, f"[系统] 发送失败: {e}")
+                break
+            self.tc_cli_send_stop.wait(interval / 1000.0)
+        self.ui_call(self.finish_tc_cli, seq_done)
+
+    def finish_tc_cli(self, seq_done=False):
+        self.tc_cli_thread = None
+        self._refresh_send_buttons()
+        if seq_done:
+            self.status_var.set(
+                f"列表已走完，共发送 {self.tc_cli_sent} 包（已停止）")
+        else:
+            self.status_var.set(f"已停止，共发送 {self.tc_cli_sent} 包")
 
     # ---------------- 配置读写 ----------------
 
@@ -3703,7 +3976,7 @@ class App:
             self.root.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
 
         proto = self.load_setting("ui.protocol", "udp")
-        self.var_proto.set("tcp" if proto == "tcp" else "udp")
+        self.var_proto.set(proto if proto in ("udp", "tcp", "tcpclient") else "udp")
 
         # 共享模板 / T / L
         tpl = self._load_common("template", "")
@@ -3751,12 +4024,26 @@ class App:
         self._merge_ip(self.udp_target_ip_list, self.var_udp_target_ip.get())
         self._refresh_ip_combos()
 
-        # TCP
+        # TCP Server
         self.var_tcp_ip.set(self.load_setting("tcp.local_ip", "0.0.0.0"))
         self.var_tcp_port.set(self.load_setting("tcp.local_port", "8000"))
         self.var_tcp_interval.set(self.load_setting("tcp.interval", "1000"))
         self.var_tcp_continuous.set(
             self.load_setting("tcp.continuous", "0") == "1")
+
+        # TCP Client
+        self.var_tc_cli_ip.set(
+            self.load_setting("tcpclient.target_ip", "127.0.0.1"))
+        self.var_tc_cli_port.set(
+            self.load_setting("tcpclient.target_port", "9000"))
+        self.var_tc_cli_local_ip.set(
+            self.load_setting("tcpclient.local_ip", ""))
+        self.var_tc_cli_local_port.set(
+            self.load_setting("tcpclient.local_port", "0"))
+        self.var_tc_cli_interval.set(
+            self.load_setting("tcpclient.interval", "1000"))
+        self.var_tc_cli_continuous.set(
+            self.load_setting("tcpclient.continuous", "0") == "1")
 
     def save_config(self):
         try:
@@ -3808,6 +4095,19 @@ class App:
         self.save_setting("tcp.continuous",
                           "1" if self.var_tcp_continuous.get() else "0")
 
+        self.save_setting("tcpclient.target_ip",
+                          self.var_tc_cli_ip.get().strip())
+        self.save_setting("tcpclient.target_port",
+                          self.var_tc_cli_port.get().strip())
+        self.save_setting("tcpclient.local_ip",
+                          self.var_tc_cli_local_ip.get().strip())
+        self.save_setting("tcpclient.local_port",
+                          self.var_tc_cli_local_port.get().strip())
+        self.save_setting("tcpclient.interval",
+                          self.var_tc_cli_interval.get().strip())
+        self.save_setting("tcpclient.continuous",
+                          "1" if self.var_tc_cli_continuous.get() else "0")
+
     # ---------------- 退出 ----------------
 
     def on_close(self):
@@ -3815,6 +4115,12 @@ class App:
             self.udp_stop.set()
             self.tcp_stop.set()
             self.server_stop.set()
+            self.tc_cli_stop.set()
+            self.tc_cli_send_stop.set()
+        except Exception:
+            pass
+        try:
+            self.disconnect_client(quiet=True)
         except Exception:
             pass
         try:

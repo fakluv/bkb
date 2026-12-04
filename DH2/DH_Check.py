@@ -239,7 +239,7 @@ class PublicFunc:
     def float_to_hex(self, f):
         # 这两个分支都必须返回 4 字节（8 个 hex 字符）。原实现 0.0 会返回 '0'，
         # 经 str_reverse 后直接变成空串，导致每个 0 值模拟量少 4 字节、整帧错位
-        # （“模拟量为0”勾选或未勾选点位时必然触发）。
+        # （未勾选点位、或整帧全 0 时必然触发）。
         if '.' in str(f):
             val = struct.unpack('<I', struct.pack('<f', float(f)))[0]
             return self.fix_str(hex(val)[2:], 8)
@@ -897,7 +897,7 @@ def _build_dh2_ups_bat_data(modules, is_alarm, is_use_alarm, is_use_analog, func
 
             single_code += f'\n            {func.int_to_hex(alarm_num, 4)} \n            '
 
-            # 告警：勾选点位按“全局报警/恢复”置位，未勾选保持正常（与电源屏一致）
+            # 告警：勾选点位一律置报警（1），未勾选保持正常（0），与电源屏逻辑一致
             byte_num = math.ceil(alarm_num / 8) if alarm_num > 0 else 0
             if alarm_checked_keys is None:
                 single_code += ''.join('FF ' if is_alarm else '00 ' for _ in range(byte_num))
@@ -1376,8 +1376,6 @@ class PointTableApp:
         self._value_seed = random.randrange(1, 1 << 30)
         self._sn_counter = 0
         self.protocol = tk.StringVar(value="DH1")
-        self.zero_analog = tk.BooleanVar(value=False)
-        self.is_alarm = tk.BooleanVar(value=True)
 
         # 报文解析页的独立状态（不依赖左侧文件列表）
         self.parse_file_display = tk.StringVar(value="未选择（点“选择点表文件”或用左侧当前文件）")
@@ -1522,27 +1520,12 @@ class PointTableApp:
         sb.pack(side=RIGHT, fill=Y)
         self.station_list.bind("<<ListboxSelect>>", self._on_station_select)
 
-        frame_opt = ttk.LabelFrame(left_panel, text="处理选项")
-        frame_opt.pack(fill=X, pady=(0, 5))
-        inner_opt = ttk.Frame(frame_opt, padding=8)
-        inner_opt.pack(fill=BOTH, expand=True)
-
-        ttk.Checkbutton(inner_opt, text="模拟量为0（强制全部为0）",
-                        variable=self.zero_analog).pack(anchor=W, pady=2)
-
-        alarm_row = ttk.Frame(inner_opt)
-        alarm_row.pack(fill=X, pady=2)
-        ttk.Label(alarm_row, text="全局报警:").pack(side=LEFT)
-        ttk.Radiobutton(alarm_row, text="报警",
-                        variable=self.is_alarm, value=True).pack(side=LEFT, padx=2)
-        ttk.Radiobutton(alarm_row, text="恢复",
-                        variable=self.is_alarm, value=False).pack(side=LEFT, padx=2)
-        ttk.Label(inner_opt, text="(勾选的点按此设置置位；某类完全无勾选时，该类按此设置全量生成)",
-                  foreground="#888", wraplength=290, justify=LEFT).pack(anchor=W, pady=2)
-
-        proto_row = ttk.Frame(inner_opt)
-        proto_row.pack(fill=X, pady=2)
-        ttk.Label(proto_row, text="检测协议:").pack(side=LEFT)
+        # 原来的处理选项（强制模拟量为 0、报警/恢复全局开关）已取消：
+        # 每个点位的数据内容完全由“全部模拟量 / 全部告警量”的勾选（含“随机抽取模拟和报警”）决定，
+        # 未勾选的点位一律为 0（模拟量 0、告警正常）。这里只保留协议识别结果展示。
+        proto_row = ttk.Frame(left_panel)
+        proto_row.pack(fill=X, pady=(0, 5))
+        ttk.Label(proto_row, text="检测协议:").pack(side=LEFT, padx=(2, 0))
         ttk.Label(proto_row, textvariable=self.protocol,
                   foreground="blue", font=("", 10, "bold")).pack(side=LEFT, padx=5)
 
@@ -2338,9 +2321,10 @@ class PointTableApp:
         lines.append(f"  已勾选模拟量: {n_an} / {len(all_analogs)}  (勾选=有值, 未勾选=0)")
         lines.append(f"  已勾选告警:   {n_al} / {len(all_alarms)}  (勾选=报警, 未勾选=正常)")
         if n_an == 0:
-            lines.append("  → 模拟量无勾选：按全量随机生成")
+            lines.append("  → 模拟量无勾选：报文中全部为 0")
         if n_al == 0:
-            lines.append("  → 告警无勾选：按左侧【全局报警/恢复】全量生成")
+            lines.append("  → 告警无勾选：报文中全部为正常（0）")
+        lines.append("  （勾选即白名单，可用“全部模拟量/全部告警量”页或发送页的“随机抽取模拟和报警”来设置）")
         lines.append("")
 
         lines.append("【UPS/BAT 统计】")
@@ -2503,11 +2487,6 @@ class PointTableApp:
         if self._last_context:
             self._regen_message()
 
-    @staticmethod
-    def _normalize_checked(analog_keys, alarm_keys):
-        """模拟量与告警互不牵连：某类完全没有勾选时，该类退回全量原行为。"""
-        return (analog_keys or None), (alarm_keys or None)
-
     def _regen_message(self, reseed=False):
         contexts = getattr(self, 'file_contexts', [])
         ctx = getattr(self, '_displayed_context', None)
@@ -2521,25 +2500,26 @@ class PointTableApp:
         self._save_current_file_checks()
         station_name = ctx['station_name']
         analog_keys, alarm_keys = self._build_checked_keys(station_name)
-        analog_arg, alarm_arg = self._normalize_checked(analog_keys, alarm_keys)
         try:
             offset_hours = -int(self.time_offset.get())
         except Exception:
             offset_hours = 0
+        # 勾选即白名单：勾选的模拟量赋值、勾选的告警置位；未勾选一律为 0（正常）
         common = dict(station_index=1, sn=1, protocol=ctx['protocol'],
-                      zero_analog=self.zero_analog.get(),
-                      analog_checked_keys=analog_arg, alarm_checked_keys=alarm_arg,
+                      zero_analog=False,
+                      analog_checked_keys=set(analog_keys),
+                      alarm_checked_keys=set(alarm_keys),
                       files_data=ctx.get('lines'), value_seed=self._value_seed)
         try:
             power_msg = get_powerdh_code(
                 ctx['folder'], station_name, True, True, True,
-                self.is_alarm.get(), self.func, **common)
+                True, self.func, **common)
             formatted_power = self.func.deal_data(power_msg, fix_hour=offset_hours, isformat=True)
         except Exception as e:
             formatted_power = f"生成失败: {e}"
         try:
             ups_msg = get_powerdh_anolog(
-                ctx['folder'], station_name, self.is_alarm.get(), True, True,
+                ctx['folder'], station_name, True, True, True,
                 self.func, **common)
             formatted_ups = self.func.deal_data(ups_msg, fix_hour=offset_hours, isformat=True)
         except Exception as e:
@@ -2547,14 +2527,14 @@ class PointTableApp:
         station = ctx.get('station')
         station_desc = (f"数据库站点：{station['name']} | 站点号：{station['station_no']}"
                         if station else "数据库站点：未匹配（允许预览，禁止发送和校验）")
-        analog_desc = (f"{len(analog_keys)} 个（未勾选的点位为 0）" if analog_arg is not None
-                       else "无勾选（全量随机）")
-        alarm_desc = (f"{len(alarm_keys)} 个（按全局{'报警' if self.is_alarm.get() else '恢复'}置位）"
-                      if alarm_arg is not None
-                      else f"无勾选（按全局{'报警' if self.is_alarm.get() else '恢复'}全量生成）")
+        analog_desc = f"{len(analog_keys)} 个（未勾选的模拟量为 0）"
+        alarm_desc = f"{len(alarm_keys)} 个（未勾选的告警为正常）"
+        if not analog_keys and not alarm_keys:
+            analog_desc = "无勾选：全部模拟量为 0"
+            alarm_desc = "无勾选：全部告警为正常"
         summary = (f"当前文件：{ctx['file_name']} | 协议：{ctx['protocol']}\n{station_desc}\n"
                    f"模拟量勾选：{analog_desc}；告警勾选：{alarm_desc}\n"
-                   "提示：预览值与发送值一致（同一随机种子）；预览不会发送。\n\n")
+                   "提示：勾选即白名单，未勾选的点位报文里为 0；预览值与发送值一致（同一随机种子）。\n\n")
         chunk = ("=" * 68 + f"\n站点：{station_name} | 文件：{ctx['file_name']} | 协议：{ctx['protocol']}\n" + "=" * 68 +
                  "\n【电源屏报文 (Message Type 0x30)】\n" + formatted_power +
                  "\n\n【UPS/BAT 报文 (Message Type 0x33)】\n" + formatted_ups + "\n")
@@ -2750,7 +2730,9 @@ class PointTableApp:
         self.all_alarm_tree._filter()
         self._schedule_regen()
         mode_desc = "全站" if self.send_mode.get() == "全站发送" else "当前单站"
-        self._send_log(f"{mode_desc}随机抽取完成：比例 {int(ratio*100)}%，覆盖站点 {len(targets)} 个，模拟量共 {total_a} 个，告警量共 {total_l} 个。各站点独立抽取；报警/恢复由左侧处理选项统一控制。")
+        self._send_log(f"{mode_desc}随机抽取完成：比例 {int(ratio*100)}%，覆盖站点 {len(targets)} 个，"
+                       f"模拟量共 {total_a} 个，告警量共 {total_l} 个。"
+                       "勾选即白名单：勾选的模拟量赋值、勾选的告警置报警，未勾选为 0/正常。")
 
     def _selected_contexts_for_send(self):
         """单站发送必须只发“当前展示的那个文件”，避免同站点号多文件被一起发出。"""
@@ -2782,16 +2764,17 @@ class PointTableApp:
         station = ctx['station']
         if not station:
             raise RuntimeError(f"文件 {ctx['file_name']} 未匹配站点，禁止发送")
-        analog_arg, alarm_arg = self._normalize_checked(analog_keys, alarm_keys)
+        # 勾选即白名单：勾选的赋随机值/置报警，未勾选的为 0（正常）
         kwargs = dict(station_index=station['station_no'], sn=sn, protocol=ctx['protocol'],
-                      zero_analog=cfg['zero_analog'], analog_checked_keys=analog_arg,
-                      alarm_checked_keys=alarm_arg, files_data=ctx.get('lines'),
+                      zero_analog=False,
+                      analog_checked_keys=set(analog_keys),
+                      alarm_checked_keys=set(alarm_keys), files_data=ctx.get('lines'),
                       value_seed=cfg['value_seed'])
         if kind == 'power':
             msg = get_powerdh_code(ctx['folder'], ctx['station_name'], True, True, True,
-                                   cfg['is_alarm'], self.func, **kwargs)
+                                   True, self.func, **kwargs)
         else:
-            msg = get_powerdh_anolog(ctx['folder'], ctx['station_name'], cfg['is_alarm'],
+            msg = get_powerdh_anolog(ctx['folder'], ctx['station_name'], True,
                                      True, True, self.func, **kwargs)
         # deal_data 的 fix_hour 采用“当前时间 - fix_hour小时”，传入负值实现明确的加减偏移。
         raw_hex, stamp = self.func.deal_data(msg, fix_hour=-cfg['time_offset'],
@@ -2813,14 +2796,25 @@ class PointTableApp:
             if not self.site_info_list:
                 raise RuntimeError("请先点击“获取数据连接并更新左侧站点”")
             contexts = self._selected_contexts_for_send()
+            # 全都没勾选时发出去的是“全 0（无报警）”报文，先确认一次，避免误发
+            total_checked = 0
+            for ctx in contexts:
+                a_keys, l_keys = self._build_checked_keys_for_context(ctx)
+                total_checked += len(a_keys) + len(l_keys)
+            if total_checked == 0:
+                if not messagebox.askyesno(
+                        "确认发送",
+                        "当前没有勾选任何模拟量 / 告警量点位。\n\n"
+                        "将发送全部为 0 的报文（模拟量全 0、告警全正常）。\n"
+                        "是否继续？"):
+                    self._send_log("已取消发送：没有勾选任何点位")
+                    return
             # 主线程一次性取值，子线程只读这份快照（子线程读 Tk 变量会偶发崩溃）
             try:
                 cfg = {
                     'target_ip': self.db_host.get().strip(),
                     'target_port': int(self.target_port.get()),
                     'source_port': int(self.source_port.get()),
-                    'is_alarm': bool(self.is_alarm.get()),
-                    'zero_analog': bool(self.zero_analog.get()),
                     'time_offset': int(self.time_offset.get()),
                     'interval': float(self.send_interval.get()),
                     'value_seed': self._value_seed,

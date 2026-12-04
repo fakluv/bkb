@@ -762,7 +762,7 @@ class NMSCompareApp:
             self._running = False
 
     def _find_excel_station(self, station_name):
-        # 第一阶段 O(1) 精确/去“站”匹配。
+        # 仅做 O(1) 精确/去“站”匹配（已移除模糊包含匹配）。
         index = self._excel_station_index
         if station_name in index:
             return station_name, index[station_name]
