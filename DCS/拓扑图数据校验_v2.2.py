@@ -771,11 +771,6 @@ class NMSCompareApp:
         if alt in index:
             return alt, index[alt]
 
-        # 仅在确实没有精确匹配时才执行模糊匹配。
-        for k, v in self.excel_data.items():
-            kk = k.replace("站", "")
-            if kk and (kk in alt or alt in kk):
-                return k, v
         return None, None
 
     def _compare_one_station(self, station_no, station_name, base_url):
