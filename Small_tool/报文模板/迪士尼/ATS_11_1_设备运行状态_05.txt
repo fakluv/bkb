@@ -1,0 +1,38 @@
+AA #帧开始标志#                                              
+20 02 #应用层通信协议版本号#                                   
+(009F) #帧长度(从MSG_ID开始到CRC校验结束)#                     
+<                                                      #0E：黄网未连接#
+51 #Message Type#                                      #0D：紫网未连接#
+00 00 00 68 #线路ID#                                    #0B：直连黄网未连接#
+[6B 17 D3 A5] #时间戳#                                   #07：直连紫网未连接#
+00 00 00 90 #报文序列号#
+0014 #设备运行总数#
+00 00 05 00 01 0E 00   # SUN SER - Gateway Server-A (ID:1, 类型:05) 黄网未连接 #
+00 00 05 00 02 0E 00   # SUN SER - Gateway Server-B (ID:2, 类型:05) 黄网未连接 #
+00 00 05 00 03 0E 00   # SUN SER - Central Server-A (ID:3, 类型:05) 黄网未连接 #
+00 00 05 00 04 0E 00   # SUN SER - Central Server-B (ID:4, 类型:05) 黄网未连接 #
+00 00 05 00 05 0E 00   # SUN SCR - SC W/S A (ID:5, 类型:05) 黄网未连接 #
+00 00 05 00 06 0E 00   # SUN SER - SC W/S B (ID:6, 类型:05) 黄网未连接 #
+00 00 05 00 07 0E 00   # SUN SER - Local ATS Server-A (ID:7, 类型:05) 黄网未连接 #
+00 00 05 00 08 0E 00   # SUN SER - Local ATS Server-B (ID:8, 类型:05) 黄网未连接 #
+00 00 05 00 09 0E 00   # SUN SER - ATS MT W/S (ID:9, 类型:05) 黄网未连接 #
+00 00 05 00 0A 0E 00   # SUN SCR - CC W/S A (ID:10, 类型:05) 黄网未连接 #
+00 00 05 00 0B 0E 00   # SUN SER - CC W/S B (ID:11, 类型:05) 黄网未连接 #
+00 00 05 00 0C 0E 00   # SUN SER - FEP-A (ID:12, 类型:05) 黄网未连接 #
+00 00 05 00 0D 0E 00   # SUN SER - FEP-B (ID:13, 类型:05) 黄网未连接 #
+00 00 05 00 0E 0E 00   # DIS SER - ATS Mon W/S (DIS) (ID:14, 类型:05) 黄网未连接 #
+00 00 05 00 0F 0E 00   # SST SER  - ATS Mon W/S (SST) (ID:15, 类型:05) 黄网未连接 #
+00 00 05 00 10 0E 00   # KBD Room102 - ATS Mon W/S (KBD 102) (ID:16, 类型:05) 黄网未连接 #
+00 00 05 00 11 0E 00   # MTR HQ 15/F - ATS Mon W/S (MTR HQ) (ID:17, 类型:05) 黄网未连接 #
+00 00 05 00 12 0E 00   # OCC OCR - ATS Mon W/S (OCC) (ID:18, 类型:05) 黄网未连接 #
+00 00 05 00 13 0E 00   # TSY SIG Sub-depot - ATS Mon W/S (TSY Sub-depot) (ID:19, 类型:05) 黄网未连接 #
+00 00 05 00 14 0E 00   # SHD CIL - ATS Monitoring Workstation (ID:20, 类型:05) 黄网未连接 #
+FC FC 53 69 #CRC校验#
+>
+55 #帧的结束标识#
+
+
+#0E：黄网未连接#
+#0D：紫网未连接#
+#0B：直连黄网未连接#
+#07：直连紫网未连接#

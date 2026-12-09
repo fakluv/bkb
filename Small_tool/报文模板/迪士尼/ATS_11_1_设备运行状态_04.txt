@@ -1,0 +1,32 @@
+AA #帧开始标志#
+20 02 #应用层通信协议版本号#
+(009F) #帧长度(从MSG_ID开始到CRC校验结束)#
+<
+51 #Message Type#
+00 00 00 68 #线路ID#
+[6B 17 D3 5E] #时间戳#
+00 00 00 8F #报文序列号#
+0014 #设备运行总数#
+00 00 04 00 01 55 00   # SUN SER - Gateway Server-A (ID:1, 类型:04) 主状态 #
+00 00 04 00 02 55 00   # SUN SER - Gateway Server-B (ID:2, 类型:04) 主状态 #
+00 00 04 00 03 55 00   # SUN SER - Central Server-A (ID:3, 类型:04) 主状态 #
+00 00 04 00 04 55 00   # SUN SER - Central Server-B (ID:4, 类型:04) 主状态 #
+00 00 04 00 05 55 00   # SUN SCR - SC W/S A (ID:5, 类型:04) 主状态 #
+00 00 04 00 06 55 00   # SUN SER - SC W/S B (ID:6, 类型:04) 主状态 #
+00 00 04 00 07 55 00   # SUN SER - Local ATS Server-A (ID:7, 类型:04) 主状态 #
+00 00 04 00 08 55 00   # SUN SER - Local ATS Server-B (ID:8, 类型:04) 主状态 #
+00 00 04 00 09 55 00   # SUN SER - ATS MT W/S (ID:9, 类型:04) 主状态 #
+00 00 04 00 0A 55 00   # SUN SCR - CC W/S A (ID:10, 类型:04) 主状态 #
+00 00 04 00 0B 55 00   # SUN SER - CC W/S B (ID:11, 类型:04) 主状态 #
+00 00 04 00 0C 55 00   # SUN SER - FEP-A (ID:12, 类型:04) 主状态 #
+00 00 04 00 0D 55 00   # SUN SER - FEP-B (ID:13, 类型:04) 主状态 #
+00 00 04 00 0E 55 00   # DIS SER - ATS Mon W/S (DIS) (ID:14, 类型:04) 主状态 #
+00 00 04 00 0F 55 00   # SST SER  - ATS Mon W/S (SST) (ID:15, 类型:04) 主状态 #
+00 00 04 00 10 55 00   # KBD Room102 - ATS Mon W/S (KBD 102) (ID:16, 类型:04) 主状态 #
+00 00 04 00 11 55 00   # MTR HQ 15/F - ATS Mon W/S (MTR HQ) (ID:17, 类型:04) 主状态 #
+00 00 04 00 12 55 00   # OCC OCR - ATS Mon W/S (OCC) (ID:18, 类型:04) 主状态 #
+00 00 04 00 13 55 00   # TSY SIG Sub-depot - ATS Mon W/S (TSY Sub-depot) (ID:19, 类型:04) 主状态 #
+00 00 04 00 14 55 00   # SHD CIL - ATS Monitoring Workstation (ID:20, 类型:04) 主状态 #
+DE 8E 52 B0 #CRC校验#
+>
+55 #帧的结束标识#

@@ -1713,6 +1713,17 @@ class NMSApp(tk.Tk):
         self.global_sw_var = tk.IntVar(value=0)
         self.global_port_var = tk.IntVar(value=0)
 
+        # 端口状态面板（跟随交换机列表选中行联动）
+        self.port_show_all_var = tk.BooleanVar(value=False)   # 默认只显示已配置端口
+        self.port_only_bad_var = tk.BooleanVar(value=False)
+        self.port_filter_var = tk.StringVar(value="")
+        self.port_title_var = tk.StringVar(value="当前：未选择交换机")
+        self.port_tree = None
+        self._current_sw_idx = None
+        self._port_refreshing = False
+        self._suppress_click = False      # 双击时抑制双击产生的第二次单击动作
+        self._suppress_port_click = False
+
         self.current_packet = None
         self.continuous_running = False
         self.after_id = None
@@ -1915,6 +1926,12 @@ class NMSApp(tk.Tk):
         ttk.Button(btn_frame, text="拓扑图数据校验",
                    command=self.open_topology_check).pack(side='left', padx=8)
 
+        hint = ttk.Label(left_frame,
+                         text="提示：单击「整机状态」格循环切换（0/1/2/3 直设）；单击「编辑端口」跳到下方端口面板；"
+                              "双击行打开原设置弹窗；右键可批量设置选中设备",
+                         foreground="gray")
+        hint.pack(fill='x', padx=8, pady=(0, 2))
+
         # 设备列表（交换机 / AP / WAC 三个页签）
         self.list_nb = ttk.Notebook(left_frame)
         self.list_nb.pack(fill='both', expand=True, padx=5, pady=5)
@@ -1923,12 +1940,11 @@ class NMSApp(tk.Tk):
         self.list_nb.add(sw_tab, text='交换机')
 
         tree_frame = ttk.Frame(sw_tab)
-        tree_frame.pack(fill='both', expand=True)
         tree_frame.rowconfigure(0, weight=1)
         tree_frame.columnconfigure(0, weight=1)
 
         columns = ("选择", "编号", "线路", "主机名", "车站", "端口数", "整机状态", "端口设置")
-        self.tree = ttk.Treeview(tree_frame, columns=columns, show='headings')
+        self.tree = ttk.Treeview(tree_frame, columns=columns, show='headings', height=9)
         for c, t, w in [("选择","选择",50),("编号","编号",70),("线路","线路",60),
                         ("主机名","主机名",160),("车站","车站",90),("端口数","端口数",70),
                         ("整机状态","整机状态",100),("端口设置","端口设置",80)]:
@@ -1936,6 +1952,12 @@ class NMSApp(tk.Tk):
             self.tree.column(c, width=w,
                              anchor='w' if c in ("主机名", "车站") else 'center')
         self.tree.bind("<ButtonRelease-1>", self.on_tree_click)
+        self.tree.bind("<<TreeviewSelect>>", self.on_sw_tree_select)
+        self.tree.bind("<Double-1>", self.on_sw_tree_double)
+        self.tree.bind("<Button-3>", self.show_sw_context_menu)
+        for k, v in (("0", 0), ("1", 1), ("2", 2), ("3", 3)):
+            self.tree.bind(f"<Key-{k}>", lambda e, v=v: self.set_sw_status_selected(v))
+        self.tree.tag_configure("sw_bad", foreground="#C00000")
 
         vsb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
         hsb = ttk.Scrollbar(tree_frame, orient="horizontal", command=self.tree.xview)
@@ -1943,6 +1965,10 @@ class NMSApp(tk.Tk):
         self.tree.grid(row=0, column=0, sticky='nsew')
         vsb.grid(row=0, column=1, sticky='ns')
         hsb.grid(row=1, column=0, sticky='ew')
+
+        # ---------- 端口状态面板（常驻，跟随选中交换机） ----------
+        self._build_port_panel(sw_tab)
+        tree_frame.pack(fill='both', expand=True)
 
         # ---------- AP 页签 ----------
         ap_tab = ttk.Frame(self.list_nb)
@@ -2028,6 +2054,375 @@ class NMSApp(tk.Tk):
         self.btn_stop_continuous = ttk.Button(row3, text="停止发送", command=self.stop_continuous_send, state="disabled")
         self.btn_stop_continuous.pack(side='left', padx=2)
         ttk.Label(row3, text="时间戳实时变化").pack(side='left', padx=8)
+
+    # ---------- 端口状态面板（常驻） ----------
+    def _build_port_panel(self, parent):
+        box = ttk.LabelFrame(
+            parent, text="端口状态面板（跟随上方选中的交换机；单击“状态”格循环 正常→故障→超标，"
+                         "双击交换机行打开原详细设置窗口）")
+        box.pack(side='bottom', fill='x', padx=0, pady=(4, 0))
+
+        bar1 = ttk.Frame(box); bar1.pack(fill='x', padx=6, pady=(4, 2))
+        ttk.Label(bar1, textvariable=self.port_title_var,
+                  font=("Arial", 9, "bold")).pack(side='left')
+        ttk.Button(bar1, text="全部正常", width=9,
+                   command=lambda: self.set_all_ports_of_current(0)).pack(side='right', padx=2)
+        ttk.Button(bar1, text="全部超标", width=9,
+                   command=lambda: self.set_all_ports_of_current(2)).pack(side='right', padx=2)
+        ttk.Button(bar1, text="全部故障", width=9,
+                   command=lambda: self.set_all_ports_of_current(1)).pack(side='right', padx=2)
+
+        bar2 = ttk.Frame(box); bar2.pack(fill='x', padx=6, pady=(0, 2))
+        ttk.Checkbutton(bar2, text="显示全部端口", variable=self.port_show_all_var,
+                        command=self.refresh_port_panel).pack(side='left', padx=(0, 8))
+        ttk.Checkbutton(bar2, text="只看异常", variable=self.port_only_bad_var,
+                        command=self.refresh_port_panel).pack(side='left', padx=(0, 8))
+        ttk.Label(bar2, text="搜索:").pack(side='left')
+        ttk.Entry(bar2, textvariable=self.port_filter_var, width=12).pack(side='left', padx=4)
+        self.port_filter_var.trace_add("write", lambda *a: self.refresh_port_panel())
+        ttk.Label(bar2, text="可 Ctrl/Shift 多选后按 0/1/2 或空格批量设置",
+                  foreground="gray").pack(side='left', padx=8)
+
+        pf = ttk.Frame(box); pf.pack(fill='x', padx=6, pady=(0, 6))
+        pf.rowconfigure(0, weight=1); pf.columnconfigure(0, weight=1)
+        cols = ("端口", "端口名", "设备", "设备IP", "状态")
+        self.port_tree = ttk.Treeview(pf, columns=cols, show='headings', height=7,
+                                      selectmode="extended")
+        for c, t, w, anc in [("端口", "端口", 55, 'center'), ("端口名", "端口名", 75, 'center'),
+                             ("设备", "设备", 240, 'w'), ("设备IP", "设备IP", 110, 'w'),
+                             ("状态", "状态", 70, 'center')]:
+            self.port_tree.heading(c, text=t)
+            self.port_tree.column(c, width=w, anchor=anc)
+        self.port_tree.tag_configure("p1", foreground="#C00000")   # 故障
+        self.port_tree.tag_configure("p2", foreground="#B26B00")   # 超标
+        self.port_tree.bind("<ButtonRelease-1>", self.on_port_tree_click)
+        self.port_tree.bind("<Double-1>", lambda e: setattr(self, "_suppress_port_click", True))
+        for k, v in (("0", 0), ("1", 1), ("2", 2)):
+            self.port_tree.bind(f"<Key-{k}>", lambda e, v=v: self.set_port_status_selected(v))
+        self.port_tree.bind("<space>", lambda e: self.set_port_status_selected(None))
+        vsb = ttk.Scrollbar(pf, orient="vertical", command=self.port_tree.yview)
+        self.port_tree.configure(yscrollcommand=vsb.set)
+        self.port_tree.grid(row=0, column=0, sticky='nsew')
+        vsb.grid(row=0, column=1, sticky='ns')
+
+    # ---------- 端口面板数据 ----------
+    def _port_rows_for(self, sw):
+        """返回 (rows, 已配置端口数, 总端口数)，row = (端口号, 端口名, 设备, IP, 是否已配置)"""
+        key = self._sw_status_key(sw)
+        dev_map = self.port_mapping.get(key, {}) or {}
+        info = {}
+        for p in sw.get("ports", []) or []:
+            try:
+                info[int(p.get("port_id"))] = p
+            except Exception:
+                continue
+
+        if self.version == 'Disney':
+            total = int(sw.get("total_ports", 0) or 0)
+            if self.port_show_all_var.get():
+                top = max([total] + list(dev_map.keys()) + list(info.keys()))
+                ids = list(range(1, top + 1))
+            else:
+                ids = sorted(set(dev_map.keys()) | set(info.keys()))
+        elif self.version in ('V3.0', 'V4.0', 'V6.0'):
+            ids = sorted(info.keys())
+            total = len(ids)
+        else:
+            ids = sorted(dev_map.keys())
+            total = int(sw.get("total_ports", 0) or len(ids))
+
+        rows = []
+        for pid in ids:
+            dev = dev_map.get(pid) or info.get(pid, {}).get("dev", "")
+            ip = info.get(pid, {}).get("ip", "")
+            pname = info.get(pid, {}).get("port_name", "")
+            rows.append((pid, pname, dev, ip, bool(dev)))
+        return rows, sum(1 for r in rows if r[4]), total
+
+    def _all_port_ids(self, sw):
+        """该交换机参与报文编码的全部端口号（不受面板过滤影响）"""
+        key = self._sw_status_key(sw)
+        dev_map = self.port_mapping.get(key, {}) or {}
+        if self.version == 'Disney':
+            total = int(sw.get("total_ports", 0) or 0)
+            return list(range(1, total + 1)) if total else sorted(dev_map)
+        if self.version in ('V3.0', 'V4.0', 'V6.0'):
+            return sorted(int(p['port_id']) for p in sw.get('ports', []))
+        return sorted(dev_map)
+
+    def refresh_port_panel(self):
+        if self.port_tree is None or self._port_refreshing:
+            return
+        self._port_refreshing = True
+        try:
+            for iid in self.port_tree.get_children():
+                self.port_tree.delete(iid)
+            idx = self._current_sw_idx
+            if idx is None or not (0 <= idx < len(self.all_switches)):
+                self.port_title_var.set("当前：未选择交换机（点上方任一行）")
+                return
+            sw = self.all_switches[idx]
+            key = self._sw_status_key(sw)
+            st = self.switch_status.get(key, (0, {}))
+            pstat = (st[1] if len(st) > 1 else {}) or {}
+            rows, n_cfg, total = self._port_rows_for(sw)
+            kw = self.port_filter_var.get().strip().lower()
+            only_bad = self.port_only_bad_var.get()
+            shown = 0
+            for pid, pname, dev, ip, cfg in rows:
+                val = int(pstat.get(pid, 0) or 0)
+                if only_bad and val == 0:
+                    continue
+                if kw and kw not in f"{pid} {pname} {dev} {ip}".lower():
+                    continue
+                tags = [str(pid)] + ([f"p{val}"] if val else [])
+                self.port_tree.insert(
+                    "", "end",
+                    values=(pid, pname, dev or "（未接设备）", ip,
+                            PORT_STATUS_TEXTS[val] if 0 <= val < len(PORT_STATUS_TEXTS) else "正常"),
+                    tags=tuple(tags))
+                shown += 1
+            line_txt = LINE_NAME.get(sw.get("line"), "")
+            prefix = f"{line_txt} " if line_txt else ""
+            bad = sum(1 for v in pstat.values() if int(v or 0) != 0)
+            self.port_title_var.set(
+                f"当前：{prefix}#{sw['no']} {sw['hostname']}　"
+                f"端口 {total} 个 / 已配置 {n_cfg} / 显示 {shown}"
+                + (f" / 异常 {bad}" if bad else ""))
+        finally:
+            self._port_refreshing = False
+
+    def _panel_sw(self):
+        idx = self._current_sw_idx
+        if idx is None or not (0 <= idx < len(self.all_switches)):
+            return None, None
+        return idx, self.all_switches[idx]
+
+    def _port_iid_pids(self, iids):
+        out = []
+        for iid in iids or ():
+            tags = self.port_tree.item(iid, "tags") if self.port_tree else ()
+            if tags:
+                try:
+                    out.append((iid, int(tags[0])))
+                except Exception:
+                    pass
+        return out
+
+    def on_port_tree_click(self, event):
+        if self._suppress_port_click:
+            self._suppress_port_click = False
+            return
+        if self.port_tree is None or self._port_refreshing:
+            return
+        if self.port_tree.identify_region(event.x, event.y) != "cell":
+            return
+        iid = self.port_tree.identify_row(event.y)
+        if not iid:
+            return
+        cols = list(self.port_tree["columns"])
+        col = self.port_tree.identify_column(event.x)
+        try:
+            name = cols[int(col.replace("#", "")) - 1]
+        except Exception:
+            return
+        if name != "状态":
+            return
+        self._apply_port_status([iid], None)
+
+    def set_port_status_selected(self, value=None):
+        if self.port_tree is None:
+            return
+        self._apply_port_status(self.port_tree.selection(), value)
+
+    def _apply_port_status(self, iids, value=None):
+        idx, sw = self._panel_sw()
+        pairs = self._port_iid_pids(iids)
+        if sw is None or not pairs:
+            return
+        key = self._sw_status_key(sw)
+        st = self.switch_status.get(key, (0, {}))
+        sw_st = int(st[0]) if st else 0
+        pstat = dict(st[1] or {}) if len(st) > 1 else {}
+        for iid, pid in pairs:
+            cur = int(pstat.get(pid, 0) or 0)
+            new = (cur + 1) % 3 if value is None else int(value)
+            pstat[pid] = new
+            self.port_tree.set(iid, "状态", PORT_STATUS_TEXTS[new])
+            self.port_tree.item(iid, tags=tuple([str(pid)] + ([f"p{new}"] if new else [])))
+        self.switch_status[key] = (sw_st, pstat)
+        self._refresh_port_title(sw, pstat)
+
+    def _refresh_port_title(self, sw, pstat):
+        try:
+            rows, n_cfg, total = self._port_rows_for(sw)
+        except Exception:
+            return
+        shown = len(self.port_tree.get_children()) if self.port_tree else 0
+        line_txt = LINE_NAME.get(sw.get("line"), "")
+        prefix = f"{line_txt} " if line_txt else ""
+        bad = sum(1 for v in pstat.values() if int(v or 0) != 0)
+        self.port_title_var.set(
+            f"当前：{prefix}#{sw['no']} {sw['hostname']}　"
+            f"端口 {total} 个 / 已配置 {n_cfg} / 显示 {shown}"
+            + (f" / 异常 {bad}" if bad else ""))
+
+    def set_all_ports_of_current(self, value, idx=None):
+        idx = self._current_sw_idx if idx is None else idx
+        if idx is None or not (0 <= idx < len(self.all_switches)):
+            messagebox.showinfo("提示", "请先在上方选择一台交换机", parent=self)
+            return
+        sw = self.all_switches[idx]
+        key = self._sw_status_key(sw)
+        st = self.switch_status.get(key, (0, {}))
+        sw_st = int(st[0]) if st else 0
+        pids = self._all_port_ids(sw)
+        if not pids:
+            messagebox.showinfo("提示", f"交换机 {sw['no']} 没有可设置的端口", parent=self)
+            return
+        self.switch_status[key] = (sw_st, {p: int(value) for p in pids})
+        self.refresh_port_panel()
+        self._set_status(f"#{sw['no']} {sw['hostname']} 全部 {len(pids)} 个端口设为"
+                         f"{PORT_STATUS_TEXTS[int(value)]}")
+
+    def set_all_ports_selected(self, value):
+        idxs = self._selected_sw_indices()
+        if not idxs:
+            messagebox.showinfo("提示", "请先选中交换机行", parent=self)
+            return
+        for idx in idxs:
+            self.set_all_ports_of_current(value, idx=idx)
+        self._set_status(f"已设置 {len(idxs)} 台交换机的端口状态：{PORT_STATUS_TEXTS[int(value)]}")
+
+    # ---------- 交换机列表：整机状态快捷操作 ----------
+    def _sw_iid(self, idx):
+        children = self.tree.get_children()
+        return children[idx] if 0 <= idx < len(children) else None
+
+    def _selected_sw_indices(self):
+        out = []
+        for iid in self.tree.selection():
+            tags = self.tree.item(iid, "tags")
+            if tags:
+                try:
+                    out.append(int(tags[0]))
+                except Exception:
+                    pass
+        if not out and self._current_sw_idx is not None:
+            out = [self._current_sw_idx]
+        return out
+
+    def _set_sw_status(self, idx, value, refresh=True):
+        if not (0 <= idx < len(self.all_switches)):
+            return
+        sw = self.all_switches[idx]
+        key = self._sw_status_key(sw)
+        st = self.switch_status.get(key, (0, {}))
+        pstat = (st[1] if len(st) > 1 else {}) or {}
+        value = int(value)
+        self.switch_status[key] = (value, pstat)
+        iid = self._sw_iid(idx)
+        if iid:
+            self.tree.set(iid, "整机状态", SW_STATUS_TEXTS[value])
+            tags = [str(idx)] + (["sw_bad"] if value else [])
+            self.tree.item(iid, tags=tuple(tags))
+        if refresh:
+            self._refresh_port_title(sw, pstat)
+
+    def cycle_sw_status(self, idx):
+        if not (0 <= idx < len(self.all_switches)):
+            return
+        key = self._sw_status_key(self.all_switches[idx])
+        cur = int(self.switch_status.get(key, (0, {}))[0] or 0)
+        order = [0, 1, 2, 3]
+        nxt = order[(order.index(cur) + 1) % 4] if cur in order else 0
+        self._set_sw_status(idx, nxt)
+        self._set_status(f"#{self.all_switches[idx]['no']} "
+                         f"{self.all_switches[idx]['hostname']} 整机状态：{SW_STATUS_TEXTS[nxt]}")
+
+    def set_sw_status_selected(self, value):
+        idxs = self._selected_sw_indices()
+        if not idxs:
+            return
+        for idx in idxs:
+            self._set_sw_status(idx, value)
+        self._set_status(f"已设置 {len(idxs)} 台交换机整机状态：{SW_STATUS_TEXTS[int(value)]}")
+
+    def on_sw_tree_select(self, event=None):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        try:
+            self._current_sw_idx = int(self.tree.item(sel[0], "tags")[0])
+        except Exception:
+            return
+        self.refresh_port_panel()
+
+    def on_sw_tree_double(self, event):
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return
+        self._suppress_click = True
+        try:
+            idx = int(self.tree.item(iid, "tags")[0])
+        except Exception:
+            return
+        self._current_sw_idx = idx
+        self.refresh_port_panel()
+        col = self.tree.identify_column(event.x)
+        cols = list(self.tree["columns"])
+        try:
+            name = cols[int(col.replace("#", "")) - 1]
+        except Exception:
+            name = ""
+        if name == "整机状态":
+            self.open_sw_status_menu(idx)
+        else:
+            self.open_port_settings(idx)
+
+    def show_sw_context_menu(self, event):
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return
+        try:
+            idx = int(self.tree.item(iid, "tags")[0])
+        except Exception:
+            return
+        if iid not in self.tree.selection():
+            self.tree.selection_set(iid)
+        self._current_sw_idx = idx
+        self.refresh_port_panel()
+        n = len(self.tree.selection())
+
+        m = tk.Menu(self, tearoff=0)
+        m.add_command(label="打开整机状态设置（弹窗）",
+                      command=lambda: self.open_sw_status_menu(idx))
+        m.add_command(label="打开端口设置（弹窗）",
+                      command=lambda: self.open_port_settings(idx))
+        m.add_separator()
+        sub_sw = tk.Menu(m, tearoff=0)
+        for txt, v in (("正常", 0), ("整机故障", 1), ("高负载", 2), ("端口异常", 3)):
+            sub_sw.add_command(label=txt, command=lambda v=v: self._set_sw_status(idx, v))
+        m.add_cascade(label="本机整机状态", menu=sub_sw)
+        sub_p = tk.Menu(m, tearoff=0)
+        for txt, v in (("全部正常", 0), ("全部故障", 1), ("全部超标", 2)):
+            sub_p.add_command(label=txt,
+                              command=lambda v=v: self.set_all_ports_of_current(v, idx=idx))
+        m.add_cascade(label="本机端口状态", menu=sub_p)
+        if n > 1:
+            m.add_separator()
+            sub_b1 = tk.Menu(m, tearoff=0)
+            for txt, v in (("正常", 0), ("整机故障", 1), ("高负载", 2), ("端口异常", 3)):
+                sub_b1.add_command(label=txt, command=lambda v=v: self.set_sw_status_selected(v))
+            m.add_cascade(label=f"选中 {n} 台 · 整机状态", menu=sub_b1)
+            sub_b2 = tk.Menu(m, tearoff=0)
+            for txt, v in (("全部正常", 0), ("全部故障", 1), ("全部超标", 2)):
+                sub_b2.add_command(label=txt, command=lambda v=v: self.set_all_ports_selected(v))
+            m.add_cascade(label=f"选中 {n} 台 · 端口状态", menu=sub_b2)
+        try:
+            m.tk_popup(event.x_root, event.y_root)
+        finally:
+            m.grab_release()
 
     # ---------- AP / WAC 列表 ----------
     def _create_point_tree(self, parent, kind):
@@ -2173,16 +2568,9 @@ class NMSApp(tk.Tk):
         if not self.all_switches:
             self._log(f"全局整机状态预选: {text}（暂无设备）")
             return
-        for sw in self.all_switches:
-            key = self._sw_status_key(sw)
-            if key in self.switch_status:
-                self.switch_status[key] = (sw_status, self.switch_status[key][1])
-            else:
-                self.switch_status[key] = (sw_status, {})
-        children = self.tree.get_children()
-        for idx, sw in enumerate(self.all_switches):
-            if idx < len(children):
-                self.tree.set(children[idx], column="整机状态", value=text)
+        for idx in range(len(self.all_switches)):
+            self._set_sw_status(idx, sw_status, refresh=False)
+        self.refresh_port_panel()
         self._log(f"全局整机状态已更新为: {text}")
 
     def apply_global_port_status(self):
@@ -2206,6 +2594,7 @@ class NMSApp(tk.Tk):
                 self.switch_status[key] = (self.switch_status[key][0], port_dict)
             else:
                 self.switch_status[key] = (0, port_dict)
+        self.refresh_port_panel()
         self._log(f"全局统一端口状态已更新为: {text}")
 
     # ---------- 文件选择 ----------
@@ -2803,19 +3192,31 @@ class NMSApp(tk.Tk):
         for idx, sw in enumerate(self.all_switches):
             sw_status_str = "正常"
             key = self._sw_status_key(sw)
-            if idx in self.selected_indices and key in self.switch_status:
+            if key in self.switch_status:
                 sw_status_str = SW_STATUS_TEXTS[self.switch_status[key][0]]
             if self.version in ('V3.0', 'V4.0', 'V6.0'):
                 port_count = len(sw.get('ports', []))
             else:
                 port_count = sw.get('total_ports', 0)
             line_text = LINE_NAME.get(sw.get("line"), "") if self.version == 'Disney' else ""
+            tags = [str(idx)] + (["sw_bad"] if sw_status_str != "正常" else [])
             self.tree.insert("", "end",
                              values=("☐", sw["no"], line_text, sw["hostname"], sw["station"],
-                                     port_count, sw_status_str, "设置端口"),
-                             tags=(str(idx),))
+                                     port_count, sw_status_str, "编辑端口"),
+                             tags=tuple(tags))
+        children = self.tree.get_children()
+        if children:
+            self.tree.selection_set(children[0])
+            self.tree.focus(children[0])
+            self._current_sw_idx = 0
+        else:
+            self._current_sw_idx = None
+        self.refresh_port_panel()
 
     def on_tree_click(self, event):
+        if self._suppress_click:
+            self._suppress_click = False
+            return
         region = self.tree.identify_region(event.x, event.y)
         if region != "cell":
             return
@@ -2840,15 +3241,20 @@ class NMSApp(tk.Tk):
                     self.switch_status[key] = (self.global_sw_var.get(), {})
             self._set_status(f"已选择 {len(self.selected_indices)} 台设备")
         elif col_name == "整机状态":
-            if idx not in self.selected_indices:
-                messagebox.showinfo("提示", "请先选中该设备", parent=self)
-                return
-            self.open_sw_status_menu(idx)
+            self._current_sw_idx = idx
+            self.cycle_sw_status(idx)
         elif col_name == "端口设置":
-            if idx not in self.selected_indices:
-                messagebox.showinfo("提示", "请先选中该设备", parent=self)
-                return
-            self.open_port_settings(idx)
+            # 单击不再弹窗，而是把下方端口面板切到这台机器
+            self._current_sw_idx = idx
+            if item not in self.tree.selection():
+                self.tree.selection_set(item)
+            self.refresh_port_panel()
+            if self.port_tree is not None and self.port_tree.get_children():
+                first = self.port_tree.get_children()[0]
+                self.port_tree.selection_set(first)
+                self.port_tree.focus(first)
+            self.port_tree.focus_set()
+            self._set_status("已切到端口状态面板：单击“状态”格循环切换，双击交换机行可打开原详细设置窗口")
 
     def open_sw_status_menu(self, idx):
         sw = self.all_switches[idx]
@@ -2870,12 +3276,7 @@ class NMSApp(tk.Tk):
 
         def save():
             st = var.get()
-            if key in self.switch_status:
-                self.switch_status[key] = (st, self.switch_status[key][1])
-            else:
-                self.switch_status[key] = (st, {})
-            self.tree.set(self.tree.get_children()[idx], column="整机状态",
-                          value=SW_STATUS_TEXTS[st])
+            self._set_sw_status(idx, st)
             win.destroy()
 
         btn = ttk.Frame(frame); btn.pack(pady=10)
@@ -2959,6 +3360,7 @@ class NMSApp(tk.Tk):
             win.destroy()
         except Exception:
             pass
+        self.refresh_port_panel()
         self._log(f"交换机 {no} 端口状态已保存（实时生效）")
 
     def select_all(self):
