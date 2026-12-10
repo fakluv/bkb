@@ -17,6 +17,9 @@ v3.3 变更（后续追加 TR / LT 指令、TCP Client）：
              {02 LT(1,2,3)}  每次发包从 1/2/3 里随机取一个
              {02 LT}         从“编辑 L 列表”的全局列表里随机取
              {02 LT(1,2,3@5)} 每 5 秒换一个随机值，期间保持不变
+  UDP 接收默认常开（无需按钮）：程序启动即按“本机 IP:本机端口”绑定并持续收包，
+             收到的数据以“收 ip:port (nB): HEX”打到日志区；本机 IP/端口改动后自动重绑。
+             发送与接收共用同一个 socket，源端口即本机端口。
 
   日志区新增两个按钮——
     ① 格式化报文：去掉 # 注释与 {} [] 语法，还原成纯十六进制字节流打印到日志（不推进 L/P 计数）；
@@ -368,16 +371,32 @@ def enable_text_undo(text):
     text.bind("<Control-Z>", undo)
 
 
+def norm_newlines(text):
+    """把 CRLF / 单独的 CR 统一成 LF。
+
+    必须做这一步：Tk 的 Text 控件只认 \\n 为换行，会把 \\r 当普通字符留着；
+    而 Tk 在 Windows 上写剪贴板时又把每个 \\n 扩成 \\r\\n，于是复制出去变成
+    \\r\\r\\n —— 粘到 Notepad++ 会多出空行、粘到部分 IM 里不换行。
+    """
+    if not text:
+        return text
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def read_text_file(path):
-    """读文本文件，自动识别 UTF-8 / UTF-8-BOM / GBK。"""
+    """读文本文件，自动识别 UTF-8 / UTF-8-BOM / GBK；换行统一成 \\n。"""
     with open(path, "rb") as f:
         raw = f.read()
+    text = None
     for enc in ("utf-8-sig", "utf-8", "gbk", "gb18030"):
         try:
-            return raw.decode(enc)
+            text = raw.decode(enc)
+            break
         except UnicodeDecodeError:
             continue
-    return raw.decode("utf-8", "replace")
+    if text is None:
+        text = raw.decode("utf-8", "replace")
+    return norm_newlines(text)
 
 
 # ============================================================
@@ -2169,6 +2188,15 @@ class App:
         self.udp_stop = threading.Event()
         self.sent_count = 0
 
+        # UDP 常驻 socket：收 + 发共用（接收默认开启，不需要开关按钮）
+        self.udp_sock = None
+        self.udp_sock_key = None            # 当前绑定的 (本机IP, 本机端口)
+        self.udp_recv_thread = None
+        self.udp_recv_stop = threading.Event()
+        self.udp_recv_gen = 0               # 绑定代次：重绑后旧线程自动退出
+        self._udp_rebind_after_id = None
+        self._udp_fail_key = None           # 上次绑定失败的键，避免重复刷日志
+
         self.server_socket = None
         self.accept_thread = None
         self.server_stop = threading.Event()
@@ -2212,6 +2240,7 @@ class App:
         self.var_udp_target_port = tk.StringVar(value="9000")
         self.var_udp_interval = tk.StringVar(value="1000")
         self.var_udp_continuous = tk.BooleanVar(value=False)
+        self.udp_recv_status_var = tk.StringVar(value="接收未开启")
 
         self.var_tcp_ip = tk.StringVar(value="0.0.0.0")
         self.var_tcp_port = tk.StringVar(value="8000")
@@ -2231,11 +2260,18 @@ class App:
         self.btn_tc_cli_text = tk.StringVar(value="连接")
 
         self.build_ui()
+        # 点右上角 X 也要走 on_close：保存配置、写退出日志、关闭 UDP socket
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.load_config()
         self.refresh_client_list()
         self._on_proto_change()
         self._update_seg_label()
         self._on_template_modified(reset=True)
+
+        # UDP 接收默认常开：启动即绑定，本机 IP/端口改动后自动重绑
+        self.var_udp_local_ip.trace_add("write", self._schedule_udp_rebind)
+        self.var_udp_local_port.trace_add("write", self._schedule_udp_rebind)
+        self.ensure_udp_socket()
 
         # 标题栏“置顶”图钉（失败则静默跳过，不影响主功能）
         self.pin = None
@@ -2430,6 +2466,8 @@ class App:
             row=4, column=1, sticky="ew", padx=(4, 0), pady=3)
         ttk.Checkbutton(grid, text="持续发送", variable=self.var_udp_continuous).grid(
             row=5, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        ttk.Label(grid, textvariable=self.udp_recv_status_var).grid(
+            row=6, column=0, columnspan=2, sticky="w", pady=(4, 0))
         grid.columnconfigure(1, weight=1)
 
         # --- TCP Server 配置 ---
@@ -2708,6 +2746,7 @@ class App:
         self.txt_log.pack(side="left", fill="both", expand=True)
         yscroll.pack(side="right", fill="y")
         enable_text_undo(self.txt_log)
+        self.txt_log.bind("<<Copy>>", self._clean_copy, add="+")
 
     # ---------------- 格式化 / 帧长度 ----------------
 
@@ -2988,9 +3027,69 @@ class App:
         parts, _ = self._block_texts()
         try:
             self.root.clipboard_clear()
-            self.root.clipboard_append("\n".join(parts))
+            self.root.clipboard_append(norm_newlines("\n".join(parts)))
         except Exception:
             pass
+
+    # ---- 剪贴板：统一换行符，避免复制出去变成 \r\r\n ----
+
+    def _clean_copy(self, event=None):
+        """复制时把 \r\n / \r 统一成 \n 再写剪贴板。
+
+        Tk 在 Windows 上写剪贴板会把每个 \n 扩成 \r\n；若控件里残留 \r，
+        粘到 Notepad++ 会多空行、粘到企业微信会不换行。
+        """
+        w = event.widget if event is not None else self.txt_template
+        try:
+            if not w.tag_ranges("sel"):
+                return "break"
+            txt = w.get("sel.first", "sel.last")
+        except tk.TclError:
+            return "break"
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(norm_newlines(txt))
+        except Exception:
+            return None
+        return "break"
+
+    def _clean_paste(self, event=None):
+        """粘贴时同样统一换行符，防止外部 CRLF 文本把 \r 带进控件。"""
+        w = event.widget if event is not None else self.txt_template
+        try:
+            txt = self.root.clipboard_get()
+        except Exception:
+            return "break"
+        txt = norm_newlines(txt)
+        try:
+            w.edit_separator()
+            if w.tag_ranges("sel"):
+                w.delete("sel.first", "sel.last")
+            w.insert("insert", txt)
+            w.edit_separator()
+            w.see("insert")
+        except Exception:
+            pass
+        return "break"
+
+    def _clean_cut(self, event=None):
+        """剪切同样规范化换行符。"""
+        w = event.widget if event is not None else self.txt_template
+        try:
+            if not w.tag_ranges("sel"):
+                return "break"
+            txt = w.get("sel.first", "sel.last")
+        except tk.TclError:
+            return "break"
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(norm_newlines(txt))
+            w.edit_separator()
+            w.delete("sel.first", "sel.last")
+            w.edit_separator()
+        except Exception:
+            pass
+        return "break"
 
     def _block_delete_content(self, rng):
         l0, lo, l1, hi = rng
@@ -3062,10 +3161,24 @@ class App:
         self._draw_block()
 
     def _on_text_key(self, event):
-        if not self.block:
-            return None
         ks = event.keysym
         state = event.state
+
+        # 没有块选择时接管复制/粘贴/剪切：统一换行符后再走剪贴板。
+        # （不能绑 <<Copy>> 虚拟事件——它会把下面这套 <KeyPress> 处理顶掉）
+        if not self.block:
+            if state & 0x4:
+                low = ks.lower()
+                if low == "c":
+                    self._clean_copy(event)
+                    return "break"
+                if low == "v":
+                    self._clean_paste(event)
+                    return "break"
+                if low == "x":
+                    self._clean_cut(event)
+                    return "break"
+            return None
 
         if ks == "Escape":
             self._clear_block()
@@ -3255,6 +3368,149 @@ class App:
         interval = self._parse_interval(self.var_udp_interval.get())
         return local_ip, local_port, target_ip, target_port, interval
 
+    # ---- UDP 常驻接收（默认开启，没有开关按钮） ----
+
+    def _udp_target_key(self):
+        """当前“本机 IP/端口”对应的绑定键；端口非法时返回 None。"""
+        ip = self.var_udp_local_ip.get().strip() or "0.0.0.0"
+        txt = self.var_udp_local_port.get().strip() or "0"
+        try:
+            port = int(txt)
+        except ValueError:
+            return None
+        if not 0 <= port <= 65535:
+            return None
+        return ip, port
+
+    def _udp_set_status(self, text):
+        try:
+            self.udp_recv_status_var.set(text)
+        except Exception:
+            pass
+
+    def ensure_udp_socket(self):
+        """保证常驻 UDP socket 已按当前本机 IP/端口绑定并开始收包。
+
+        返回可用的 socket；绑定失败返回 None（发送侧会自动退回临时 socket）。
+        """
+        key = self._udp_target_key()
+        if key is None:
+            if self.udp_sock is not None:
+                self.close_udp_socket()
+            self._udp_set_status("接收未开启（本机端口无效）")
+            return None
+        if key[0].count(".") != 3:
+            # 正在逐字输入 IP 时不反复尝试绑定、不刷错误日志
+            if self.udp_sock is not None:
+                self.close_udp_socket(quiet=True)
+            self._udp_set_status("接收未开启（本机 IP 无效）")
+            return None
+        if self.udp_sock is not None and self.udp_sock_key == key:
+            return self.udp_sock
+
+        self.close_udp_socket(quiet=True)
+        ip, port = key
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.bind((ip, port))
+        except Exception as e:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            self._udp_set_status("接收未开启（端口被占用）")
+            if self._udp_fail_key != key:
+                self._udp_fail_key = key
+                self.log(f"[系统] UDP 绑定 {ip}:{port} 失败：{e}")
+            return None
+
+        self._udp_fail_key = None
+        self.udp_sock = sock
+        self.udp_sock_key = key
+        self.udp_recv_gen += 1
+        gen = self.udp_recv_gen
+        self.udp_recv_stop.clear()
+        self.udp_recv_thread = threading.Thread(
+            target=self.udp_recv_loop, args=(sock, gen), daemon=True)
+        self.udp_recv_thread.start()
+
+        real_port = sock.getsockname()[1]
+        if port == 0:
+            self._udp_set_status(f"接收中 {ip}:{real_port}（端口自动分配）")
+        else:
+            self._udp_set_status(f"接收中 {ip}:{real_port}")
+        self.log(f"[系统] UDP 接收已开启 {ip}:{real_port}")
+        return sock
+
+    def udp_recv_loop(self, sock, gen):
+        while gen == self.udp_recv_gen and not self.udp_recv_stop.is_set():
+            try:
+                data, addr = sock.recvfrom(65535)
+            except OSError:
+                break
+            except Exception:
+                break
+            if gen != self.udp_recv_gen:
+                break
+            self.ui_call(
+                self.log,
+                f"收 {addr[0]}:{addr[1]} ({len(data)}B): {hex_preview(data)}")
+
+    def close_udp_socket(self, quiet=False):
+        self.udp_recv_gen += 1
+        self.udp_recv_stop.set()
+        sock = self.udp_sock
+        self.udp_sock = None
+        self.udp_sock_key = None
+        self.udp_recv_thread = None
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+        if not quiet:
+            self._udp_set_status("接收未开启")
+            self.log("[系统] UDP 接收已停止")
+
+    def _udp_send_socket(self):
+        """发送用 socket：优先复用常驻 socket，绑定失败时退回临时 socket。
+
+        工作线程里只复用已绑定的 socket，不在子线程操作 Tk（绑定由主线程负责）。
+        """
+        if threading.current_thread() is threading.main_thread():
+            sock = self.ensure_udp_socket()
+            if sock is not None:
+                return sock, False
+            return socket.socket(socket.AF_INET, socket.SOCK_DGRAM), True
+        sock = self.udp_sock
+        if sock is not None and self.udp_sock_key == self._udp_target_key():
+            return sock, False
+        return socket.socket(socket.AF_INET, socket.SOCK_DGRAM), True
+
+    def _schedule_udp_rebind(self, *_args):
+        """本机 IP / 端口改动后延迟 500ms 重绑，避免逐键触发。"""
+        if self._udp_rebind_after_id is not None:
+            try:
+                self.root.after_cancel(self._udp_rebind_after_id)
+            except Exception:
+                pass
+        try:
+            self._udp_rebind_after_id = self.root.after(
+                500, self._do_udp_rebind)
+        except Exception:
+            self._udp_rebind_after_id = None
+
+    def _do_udp_rebind(self):
+        self._udp_rebind_after_id = None
+        if self.udp_thread is not None and self.udp_thread.is_alive():
+            # 发送中不换 socket，避免打断发送循环；停发后自动应用
+            self.log("[系统] 正在发送，UDP 接收端口将在停止发送后生效")
+            return
+        try:
+            self.ensure_udp_socket()
+        except Exception:
+            pass
+
     def udp_send(self):
         if self.udp_thread is not None and self.udp_thread.is_alive():
             self.udp_stop.set()
@@ -3291,15 +3547,18 @@ class App:
                     self.status_var.set("L 列表已走完")
                     return
 
-                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock, tmp = self._udp_send_socket()
                 try:
-                    sock.bind((local_ip, local_port))
                     for i, p in enumerate(payloads, 1):
                         sock.sendto(p, (target_ip, target_port))
                         self.log(f"发送 [{i}/{len(payloads)}] {len(p)} 字节: "
                                  f"{hex_preview(p)}")
                 finally:
-                    sock.close()
+                    if tmp:
+                        try:
+                            sock.close()
+                        except Exception:
+                            pass
                 self.sent_count = len(payloads)
                 self.status_var.set(
                     f"已发送 {len(payloads)} 包（{len(segments)} 段报文）")
@@ -3310,14 +3569,7 @@ class App:
 
     def udp_loop(self, segments, local_ip, local_port, target_ip,
                  target_port, interval, list_hold):
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            sock.bind((local_ip, local_port))
-        except Exception as e:
-            self.ui_call(lambda e=e: messagebox.showerror("绑定失败", str(e)))
-            self.ui_call(self.finish_udp)
-            sock.close()
-            return
+        sock, tmp = self._udp_send_socket()
 
         seq_done = False
         cycle = 0
@@ -3358,13 +3610,22 @@ class App:
                         f"持续发送中：已发送 {cnt} 包（每轮 {len(payloads)} 段）"))
                 self.udp_stop.wait(interval / 1000.0)
         finally:
-            sock.close()
+            if tmp:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
             self.ui_call(self.finish_udp, seq_done)
 
     def finish_udp(self, seq_done=False):
         self.udp_thread = None
         self.sent_count = getattr(self, "sent_count", 0)
         self._refresh_send_buttons()
+        # 发送期间改过本机端口的话，停发后在这里应用
+        try:
+            self.ensure_udp_socket()
+        except Exception:
+            pass
         if seq_done:
             self.status_var.set(f"列表已走完，共发送 {self.sent_count} 包（已停止）")
         else:
@@ -3981,7 +4242,7 @@ class App:
         # 共享模板 / T / L
         tpl = self._load_common("template", "")
         if tpl:
-            self.txt_template.insert("1.0", tpl)
+            self.txt_template.insert("1.0", norm_newlines(tpl))
 
         t_min = self._load_common("t_min", "")
         t_max = self._load_common("t_max", "")
@@ -4059,7 +4320,7 @@ class App:
             pass
 
         self.save_setting("common.template",
-                          self.txt_template.get("1.0", "end-1c"))
+                          norm_newlines(self.txt_template.get("1.0", "end-1c")))
         if self.t_range is not None:
             self.save_setting("common.t_min", str(self.t_range[0]))
             self.save_setting("common.t_max", str(self.t_range[1]))
@@ -4117,6 +4378,16 @@ class App:
             self.server_stop.set()
             self.tc_cli_stop.set()
             self.tc_cli_send_stop.set()
+        except Exception:
+            pass
+        try:
+            if self._udp_rebind_after_id is not None:
+                self.root.after_cancel(self._udp_rebind_after_id)
+                self._udp_rebind_after_id = None
+        except Exception:
+            pass
+        try:
+            self.close_udp_socket(quiet=True)
         except Exception:
             pass
         try:
