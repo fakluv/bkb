@@ -1678,10 +1678,13 @@ class TemplatePanel(ttk.Frame):
 
         btn_row = ttk.Frame(self)
         btn_row.pack(fill="x", pady=(6, 0))
-        ttk.Button(btn_row, text="刷新", width=8,
-                   command=self.scan).pack(side="left")
+        ttk.Button(btn_row, text="刷新", width=7,
+                   command=self.scan).pack(side="left", anchor="n")
+        ttk.Button(btn_row, text="打开目录", width=9,
+                   command=self.open_template_dir).pack(
+            side="left", padx=(6, 0), anchor="n")
         ttk.Label(btn_row, text="点选即填入｜Ctrl 多选",
-                  foreground="gray", wraplength=200, justify="left").pack(
+                  foreground="gray", wraplength=110, justify="left").pack(
             side="left", padx=(8, 0))
 
         ttk.Label(self, textvariable=self.hint_var, foreground="gray",
@@ -1747,6 +1750,39 @@ class TemplatePanel(ttk.Frame):
             self.hint_var.set("还没有 .txt 模板，放进去后点“刷新”。")
         else:
             self.hint_var.set(f"共 {count[0]} 个模板")
+
+    # ---------------- 打开模板目录 ----------------
+
+    def open_template_dir(self):
+        """用资源管理器打开模板目录（不存在则先创建）。"""
+        self.root_dir = template_root_dir()
+        try:
+            if not os.path.isdir(self.root_dir):
+                os.makedirs(self.root_dir, exist_ok=True)
+        except Exception as e:
+            self.log_func(f"[模板] 无法创建目录 {self.root_dir}：{e}")
+            messagebox.showerror(
+                "打开失败",
+                f"模板目录不存在，且无法创建：\n{self.root_dir}\n\n{e}",
+                parent=self.winfo_toplevel())
+            return
+
+        opener = getattr(os, "startfile", None)
+        if opener is None:                       # 非 Windows 兜底
+            messagebox.showinfo("模板目录", self.root_dir,
+                                parent=self.winfo_toplevel())
+            return
+        try:
+            opener(self.root_dir)
+        except Exception as e:
+            self.log_func(f"[模板] 无法打开目录 {self.root_dir}：{e}")
+            messagebox.showerror(
+                "打开失败",
+                f"无法用资源管理器打开：\n{self.root_dir}\n\n{e}",
+                parent=self.winfo_toplevel())
+            return
+        self.log_func(f"已打开模板目录：{self.root_dir}")
+        self.hint_var.set(f"已打开：{self.root_dir}")
 
     # ---------------- 选择 ----------------
 
