@@ -1,5 +1,6 @@
 import os
 import sys
+import ctypes
 import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext, Toplevel, BOTH, HORIZONTAL, VERTICAL, LEFT, RIGHT, X, Y, filedialog
 import struct
@@ -1666,9 +1667,36 @@ class NMSApp(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        self.title("DCS协议报文工具 v3.2（Disney 单文件版：配置+映射同表）")
-        self.geometry("1400x800")
+        self.title("DCS协议报文工具 v3.4（Disney 单文件版 + 端口状态面板）")
         self.set_window_icon()
+
+        # 窗口尺寸按「桌面可用工作区」自适应，避免超出屏幕 / 被任务栏遮挡（不改变界面布局）
+        scr_w, scr_h = self.winfo_screenwidth(), self.winfo_screenheight()
+        wa_x, wa_y, wa_w, wa_h = 0, 0, scr_w, max(600, scr_h - 60)
+        try:
+            from ctypes import wintypes
+            rect = wintypes.RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+                wa_x, wa_y = rect.left, rect.top
+                wa_w, wa_h = rect.right - rect.left, rect.bottom - rect.top
+        except Exception:
+            pass
+        win_w = max(1100, min(1460, wa_w - 60))
+        win_h = max(660, min(960, wa_h - 90))      # 90 留给标题栏与边距
+        pos_x = wa_x + max(0, (wa_w - win_w) // 2)
+        pos_y = wa_y + max(0, (wa_h - win_h) // 2 - 10)
+        self.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
+        self.minsize(1000, 620)
+
+        # 列表行数：1080p 保持原来的 9 / 7 行；屏幕矮时自动减少，避免挤掉其他区块
+        if wa_h >= 1000:
+            self._sw_rows, self._port_rows = 9, 7
+        elif wa_h >= 880:
+            self._sw_rows, self._port_rows = 8, 6
+        elif wa_h >= 780:
+            self._sw_rows, self._port_rows = 7, 5
+        else:
+            self._sw_rows, self._port_rows = 6, 4
 
         self.data_file = tk.StringVar()
         self.mapping_file = tk.StringVar()
@@ -1754,10 +1782,17 @@ class NMSApp(tk.Tk):
 
     def set_window_icon(self):
         try:
-            base = sys._MEIPASS if hasattr(sys, '_MEIPASS') else os.path.abspath(".")
-            p = os.path.join(base, "spider.ico")
-            if os.path.exists(p):
-                self.iconbitmap(p)
+            bases = []
+            if hasattr(sys, "_MEIPASS"):
+                bases.append(sys._MEIPASS)
+            bases.append(os.path.dirname(os.path.abspath(__file__)))
+            bases.append(os.path.abspath("."))
+            for name in ("spider.ico", "Cjdowner-Cryptocurrency-Verify.ico"):
+                for base in bases:
+                    p = os.path.join(base, name)
+                    if os.path.exists(p):
+                        self.iconbitmap(p)
+                        return
         except Exception as e:
             print(f"设置图标失败：{e}")
 
@@ -1876,6 +1911,7 @@ class NMSApp(tk.Tk):
     def create_widgets(self):
         main_pane = ttk.Panedwindow(self, orient=HORIZONTAL)
         main_pane.pack(fill=BOTH, expand=True, padx=5, pady=5)
+        self.main_pane = main_pane
 
         left_frame = ttk.Frame(main_pane)
         main_pane.add(left_frame, weight=3)
@@ -1929,8 +1965,17 @@ class NMSApp(tk.Tk):
         hint = ttk.Label(left_frame,
                          text="提示：单击「整机状态」格循环切换（0/1/2/3 直设）；单击「编辑端口」跳到下方端口面板；"
                               "双击行打开原设置弹窗；右键可批量设置选中设备",
-                         foreground="gray")
+                         foreground="gray", justify='left')
         hint.pack(fill='x', padx=8, pady=(0, 2))
+        self._auto_wrap(left_frame, hint, pad=90)
+
+        # 状态栏：位置仍在整个左栏最底部，但先占位，避免窗口变矮时被挤掉
+        status_frame = ttk.Frame(left_frame)
+        status_frame.pack(side='bottom', fill='x', padx=5, pady=2)
+        self.status_label = ttk.Label(status_frame, textvariable=self.status_var,
+                                      anchor='w', justify='left')
+        self.status_label.pack(side='left', fill='x', expand=True)
+        self._auto_wrap(left_frame, self.status_label, pad=40)
 
         # 设备列表（交换机 / AP / WAC 三个页签）
         self.list_nb = ttk.Notebook(left_frame)
@@ -1944,7 +1989,8 @@ class NMSApp(tk.Tk):
         tree_frame.columnconfigure(0, weight=1)
 
         columns = ("选择", "编号", "线路", "主机名", "车站", "端口数", "整机状态", "端口设置")
-        self.tree = ttk.Treeview(tree_frame, columns=columns, show='headings', height=9)
+        self.tree = ttk.Treeview(tree_frame, columns=columns, show='headings',
+                                 height=self._sw_rows)
         for c, t, w in [("选择","选择",50),("编号","编号",70),("线路","线路",60),
                         ("主机名","主机名",160),("车站","车站",90),("端口数","端口数",70),
                         ("整机状态","整机状态",100),("端口设置","端口设置",80)]:
@@ -2006,10 +2052,6 @@ class NMSApp(tk.Tk):
 
         self.wac_tree = self._create_point_tree(wac_tab, "wac")
 
-        status_frame = ttk.Frame(left_frame)
-        status_frame.pack(fill='x', padx=5, pady=2)
-        ttk.Label(status_frame, textvariable=self.status_var).pack(side='left')
-
         # 右侧：日志 + UDP 设置
         log_frame = ttk.Frame(right_frame)
         log_frame.pack(fill='both', expand=True, padx=5, pady=5)
@@ -2055,6 +2097,40 @@ class NMSApp(tk.Tk):
         self.btn_stop_continuous.pack(side='left', padx=2)
         ttk.Label(row3, text="时间戳实时变化").pack(side='left', padx=8)
 
+        # 发送设置区固定在底部（位置仍是日志下方，只是窗口变矮时不再被挤出窗口）
+        udp_frame.pack_forget()
+        udp_frame.pack(side='bottom', fill='x', padx=5, pady=(2, 5))
+        log_frame.pack_forget()
+        log_frame.pack(fill='both', expand=True, padx=5, pady=(5, 2))
+
+        self.after(160, self._init_hsash)
+        self.after(600, self._init_hsash)
+
+    def _init_hsash(self):
+        """右侧固定约 470px 宽，避免 UDP 输入框/按钮被截断（只调整一次，之后用户可自由拖动）"""
+        if getattr(self, "_hsash_done", False):
+            return
+        try:
+            w = self.main_pane.winfo_width()
+            if w <= 400:
+                return                     # 还没完成布局，等下一次回调
+            self.main_pane.sashpos(0, max(560, w - 470))
+            self._hsash_done = True
+        except Exception:
+            pass
+
+    def _auto_wrap(self, container, label, pad=60):
+        """长文本随容器宽度自动换行，避免把窗口顶宽导致右侧被裁"""
+        def _apply(event):
+            try:
+                label.configure(wraplength=max(160, event.width - pad))
+            except Exception:
+                pass
+        try:
+            container.bind("<Configure>", _apply, add="+")
+        except Exception:
+            pass
+
     # ---------- 端口状态面板（常驻） ----------
     def _build_port_panel(self, parent):
         box = ttk.LabelFrame(
@@ -2063,8 +2139,10 @@ class NMSApp(tk.Tk):
         box.pack(side='bottom', fill='x', padx=0, pady=(4, 0))
 
         bar1 = ttk.Frame(box); bar1.pack(fill='x', padx=6, pady=(4, 2))
-        ttk.Label(bar1, textvariable=self.port_title_var,
-                  font=("Arial", 9, "bold")).pack(side='left')
+        title = ttk.Label(bar1, textvariable=self.port_title_var,
+                          font=("Arial", 9, "bold"), anchor='w', justify='left')
+        title.pack(side='left', fill='x', expand=True)
+        self._auto_wrap(bar1, title, pad=300)
         ttk.Button(bar1, text="全部正常", width=9,
                    command=lambda: self.set_all_ports_of_current(0)).pack(side='right', padx=2)
         ttk.Button(bar1, text="全部超标", width=9,
@@ -2086,7 +2164,8 @@ class NMSApp(tk.Tk):
         pf = ttk.Frame(box); pf.pack(fill='x', padx=6, pady=(0, 6))
         pf.rowconfigure(0, weight=1); pf.columnconfigure(0, weight=1)
         cols = ("端口", "端口名", "设备", "设备IP", "状态")
-        self.port_tree = ttk.Treeview(pf, columns=cols, show='headings', height=7,
+        self.port_tree = ttk.Treeview(pf, columns=cols, show='headings',
+                                      height=self._port_rows,
                                       selectmode="extended")
         for c, t, w, anc in [("端口", "端口", 55, 'center'), ("端口名", "端口名", 75, 'center'),
                              ("设备", "设备", 240, 'w'), ("设备IP", "设备IP", 110, 'w'),
@@ -2615,9 +2694,11 @@ class NMSApp(tk.Tk):
             add_row("AP点表(可选):", self.ap_file, self.select_ap_file)
             add_row("WAC点表(可选):", self.wac_file, self.select_wac_file)
             r = ttk.Frame(self.file_frame); r.pack(fill='x')
-            ttk.Label(r, text="　每个数据文件同时包含交换机与端口映射（[SwitchAndPort] 平表）；"
-                              "不选 AP/WAC 点表时按端口映射设备名自动推导",
-                      foreground="gray").pack(side='left')
+            tip = ttk.Label(r, text="　每个数据文件同时包含交换机与端口映射（[SwitchAndPort] 平表）；"
+                                    "不选 AP/WAC 点表时按端口映射设备名自动推导",
+                            foreground="gray", justify='left')
+            tip.pack(side='left', fill='x', expand=True)
+            self._auto_wrap(self.file_frame, tip, pad=20)
         elif version == "V1.0":
             add_row("配置文件:", self.data_file, self.select_data_file)
             add_row("映射文件:", self.mapping_file, self.select_mapping_file)
@@ -4142,8 +4223,8 @@ class NMSApp(tk.Tk):
             self.current_packet = packet
             target_ip = self.udp_ip.get().strip()
             target_port = self.udp_port.get().strip()
-            hexstr = ' '.join(f'{b:02X}' for b in packet)
-            self._log(f"发送报文到 {target_ip}:{target_port}，长度 {len(packet)} 字节\n报文: {hexstr}")
+            # 日志只记录发送目标与长度，不再打印十六进制报文（需要时用「查看报文预览」）
+            self._log(f"发送报文到 {target_ip}:{target_port}，长度 {len(packet)} 字节")
             ok, msg = self._send_udp(packet)
             if ok:
                 self._set_status(f"发送成功: {msg}")
@@ -4382,10 +4463,10 @@ class TopologyCheckWindow(tk.Toplevel):
 
     def set_window_icon(self):
         candidates = []
-        if hasattr(sys, "_MEIPASS"):
-            candidates.append(os.path.join(sys._MEIPASS, "Cjdowner-Cryptocurrency-Verify.ico"))
-        candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                       "Cjdowner-Cryptocurrency-Verify.ico"))
+        for name in ("spider.ico", "Cjdowner-Cryptocurrency-Verify.ico"):
+            if hasattr(sys, "_MEIPASS"):
+                candidates.append(os.path.join(sys._MEIPASS, name))
+            candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), name))
         for p in candidates:
             try:
                 if os.path.exists(p):
