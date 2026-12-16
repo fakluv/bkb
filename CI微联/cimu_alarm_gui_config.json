@@ -1,0 +1,19 @@
+{
+  "dest": "192.168.1.134",
+  "master_no": "1",
+  "port": "10040",
+  "sheet": "SDI码位",
+  "interval": "1.5",
+  "startip": "192.168.2.131",
+  "count": "8",
+  "db_host": "192.168.1.134",
+  "db_port": "3306",
+  "db_name": "base",
+  "db_user": "root",
+  "send_mode": "restore",
+  "switch": false,
+  "testmode": "sample",
+  "seq": "00 19 12 A9",
+  "devno": "00 A9",
+  "crc": "1F BB 5A A7"
+}

@@ -1,0 +1,30 @@
+{
+  "ip": "192.168.1.134",
+  "port": "10071",
+  "template": "<DIAG_Meldung>\n  <DIAG_Meldung_Event>\n    <sequenceNumber>1</sequenceNumber>\n    <elementName>ST0101</elementName>\n    <elementType>TRACKSECTION</elementType>\n    <elementDomain>NX</elementDomain>\n    <elementStatus>error</elementStatus>\n    <messageType>206</messageType>\n    <messageCategory>error</messageCategory>\n    <raiseTime>2026-12-07T07:47:11.000Z</raiseTime>\n    <sendTime>2026-12-07T07:47:11.592Z</sendTime>\n    <keyValue><key>errorCode</key><value>132</value></keyValue>\n    <keyValue><key>errorKey</key><value>303069002</value></keyValue>\n    <keyValue><key>errorDetail</key><value>test alarm by ai</value></keyValue>\n    <keyValue><key>channelNumber</key><value>1</value></keyValue>\n    <keyValue><key>boardType</key><value>1</value></keyValue>\n  </DIAG_Meldung_Event>\n</DIAG_Meldung>",
+  "kvs": [
+    [
+      "errorCode",
+      "132"
+    ],
+    [
+      "errorKey",
+      "303069017"
+    ],
+    [
+      "errorDetail",
+      "test"
+    ],
+    [
+      "channelNumber",
+      "1"
+    ],
+    [
+      "boardType",
+      "1"
+    ]
+  ],
+  "error_keys": "303069001\n303069002\n303069003\n303069004\n303069005\n303069006\n303069007\n303069008\n303069009\n303069010\n303069011\n303069012\n303069013\n303069014\n303069015\n303069016\n303069017\n",
+  "msg_interval_ms": "1000",
+  "key_interval_ms": "5000"
+}
