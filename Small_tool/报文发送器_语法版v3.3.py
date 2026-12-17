@@ -399,6 +399,137 @@ def read_text_file(path):
     return norm_newlines(text)
 
 
+# ---------------- 窗口几何（兼容负坐标 / 拉回屏幕内） ----------------
+
+_GEOMETRY_RE = re.compile(r"^\s*(\d+)x(\d+)([+-])\s*(-?\d+)([+-])\s*(-?\d+)\s*$")
+
+
+def parse_geometry(geo):
+    """解析 Tk 的 geometry 字符串（如 1618x900-1046+165），返回 (w, h, x, y)；
+    解析失败返回 None，绝不抛异常。
+
+    兼容三种坐标写法：
+      +100       正偏移
+      -100       负偏移（虚拟屏幕左/上方，或多屏副屏）
+      +-1046     Tk 自己也会这样输出（+ 号后面带负号）；旧版正则把 '+-1046'
+                 整个交给 int() 才导致启动崩溃，这里把符号和数值分开处理。
+    """
+    if not geo:
+        return None
+    mm = _GEOMETRY_RE.match(str(geo))
+    if not mm:
+        return None
+    try:
+        w = int(mm.group(1))
+        h = int(mm.group(2))
+        x = int(mm.group(4))
+        y = int(mm.group(6))
+        if mm.group(3) == "-":
+            x = -abs(x)
+        # group(3)/(5) 为 '+' 时：后面的数字可能自带负号（+-1046），int() 已是负数
+        if mm.group(5) == "-":
+            y = -abs(y)
+    except (TypeError, ValueError):
+        return None
+    return w, h, x, y
+
+
+def format_geometry(w, h, x, y):
+    """规范成 Tk 标准写法：1618x900-1046+165（负号不写成 +-）。"""
+    return f"{int(w)}x{int(h)}{int(x):+d}{int(y):+d}"
+
+
+def virtual_screen_rect():
+    """所有显示器合起来的虚拟屏幕范围 (vx, vy, vw, vh)；
+    拿不到（非 Windows 等）返回 None。"""
+    if ctypes is None:
+        return None
+    try:
+        sm = ctypes.windll.user32.GetSystemMetrics
+        sm.argtypes = [ctypes.c_int]
+        sm.restype = ctypes.c_int
+        vx, vy = int(sm(76)), int(sm(77))   # SM_XVIRTUALSCREEN / SM_YVIRTUALSCREEN
+        vw, vh = int(sm(78)), int(sm(79))   # SM_CXVIRTUALSCREEN / SM_CYVIRTUALSCREEN
+        if vw > 0 and vh > 0:
+            return vx, vy, vw, vh
+    except Exception:
+        pass
+    return None
+
+
+def clamp_geometry(w, h, x, y, bounds, min_w=200, min_h=150,
+                   pad_left=0, pad_top=0, pad_right=0, pad_bottom=0):
+    """把窗口 (w, h, x, y) 夹回虚拟屏幕 bounds=(vx, vy, vw, vh) 内。
+
+    w/h 是 Tk geometry 的客户区尺寸（与 root.geometry() 一致）；pad_* 是
+    标题栏/边框相对客户区多占的像素（见 window_frame_pads）：
+      可见外框 = [x + pad_left, x + pad_left + w + pad_right] ×
+                 [y + pad_top,  y + pad_top  + h + pad_bottom]
+    超出屏幕的宽/高先缩到可见范围大小，再把位置夹回屏内；非法输入返回 None。
+    """
+    vx, vy, vw, vh = bounds
+    if vw <= 0 or vh <= 0:
+        return None
+    try:
+        w, h = int(w), int(h)
+        x, y = int(x), int(y)
+        pad_left, pad_top = int(pad_left), int(pad_top)
+        pad_right, pad_bottom = int(pad_right), int(pad_bottom)
+    except (TypeError, ValueError):
+        return None
+    max_w = max(1, vw - pad_left - pad_right)
+    max_h = max(1, vh - pad_top - pad_bottom)
+    w = max(min(int(min_w), max_w), min(w, max_w))
+    h = max(min(int(min_h), max_h), min(h, max_h))
+    x = max(vx, min(x, vx + vw - pad_left - (w + pad_right)))
+    y = max(vy, min(y, vy + vh - pad_top - (h + pad_bottom)))
+    return w, h, x, y
+
+
+def window_frame_pads(root):
+    """量当前窗口可见外框相对 Tk geometry 的额外占用 (左, 上, 右, 下)。
+
+    用 DWM 的“扩展边框”GetWindowRect 不含 Win10/11 的透明阴影边，量出来的
+    就是眼睛看到的窗口范围。量不到（未映射 / 非 Windows）返回全 0。
+    必须在 root.update_idletasks() 之后调用。
+    """
+    if ctypes is None or wintypes is None:
+        return 0, 0, 0, 0
+    try:
+        user32 = ctypes.windll.user32
+        dwmapi = ctypes.windll.dwmapi
+        user32.GetParent.argtypes = [wintypes.HWND]
+        user32.GetParent.restype = wintypes.HWND
+        get_attr = dwmapi.DwmGetWindowAttribute
+        get_attr.argtypes = [wintypes.HWND, wintypes.DWORD,
+                             ctypes.c_void_p, wintypes.DWORD]
+        get_attr.restype = ctypes.c_long
+
+        hwnd = root.winfo_id()
+        parent = user32.GetParent(wintypes.HWND(hwnd)) or hwnd
+        ext = wintypes.RECT()
+        hr = get_attr(wintypes.HWND(parent), 9,   # DWMWA_EXTENDED_FRAME_BOUNDS
+                      ctypes.byref(ext), ctypes.sizeof(ext))
+        if hr != 0:
+            return 0, 0, 0, 0
+        ew, eh = ext.right - ext.left, ext.bottom - ext.top
+        w, h = root.winfo_width(), root.winfo_height()
+        if ew <= 0 or eh <= 0 or w <= 0 or h <= 0:
+            return 0, 0, 0, 0
+        # 可见左 = geometry x + pad_left，可见宽 = ext_w = w + pad_right
+        # （即 pad_right = ew - w；pad_left 是几何 x 到可见左边的系统透明边）
+        pad_left = int(ext.left - root.winfo_x())
+        pad_top = int(ext.top - root.winfo_y())
+        pad_right = int(ew - w)
+        pad_bottom = int(eh - h)
+        # 防脏数据：装饰像素不会为负，也不会超过 200
+        if any(v < -8 or v > 200 for v in (pad_left, pad_top, pad_right, pad_bottom)):
+            return 0, 0, 0, 0
+        return pad_left, pad_top, max(0, pad_right), max(0, pad_bottom)
+    except Exception:
+        return 0, 0, 0, 0
+
+
 # ============================================================
 # 报文解析
 # ============================================================
@@ -4252,25 +4383,43 @@ class App:
         return default
 
     def load_config(self):
-        # 窗口尺寸：优先恢复上次，其次按屏幕自适应，并做一次屏幕内夹取
+        # 窗口尺寸：优先恢复上次，其次按屏幕自适应；任何脏数据都不允许崩，
+        # 并把窗口拉回虚拟屏幕内（上次被拖出屏幕 / 副屏被拔掉都能救回来）
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
-        dw = min(1320, max(1000, int(sw * 0.86)))
-        dh = min(900, max(680, int(sh * 0.84)))
-        self.root.minsize(min(1080, sw - 80), min(640, sh - 120))
+        vrect = virtual_screen_rect()
+        if vrect is None:
+            vrect = (0, 0, max(1, sw), max(1, sh))
+        vx, vy, vw, vh = vrect
+
+        dw = min(1320, max(1000, int(sw * 0.86)), vw)
+        dh = min(900, max(680, int(sh * 0.84)), vh)
+        min_w = min(1080, max(320, sw - 80), vw)
+        min_h = min(640, max(240, sh - 120), vh)
+        self.root.minsize(min_w, min_h)
 
         w, h, x, y = dw, dh, None, None
-        geo = self.load_setting("ui.geometry", "")
-        mm = re.match(r"(\d+)x(\d+)([+-]-?\d+)([+-]-?\d+)$", geo or "")
-        if mm:
-            gw, gh = int(mm.group(1)), int(mm.group(2))
-            gx, gy = int(mm.group(3)), int(mm.group(4))
-            if 400 <= gw <= sw and 300 <= gh <= sh:
+        parsed = parse_geometry(self.load_setting("ui.geometry", ""))
+        if parsed is not None:
+            gw, gh, gx, gy = parsed
+            if gw >= 400 and gh >= 300:
                 w, h, x, y = gw, gh, gx, gy
         if x is None:
-            self.root.geometry(f"{w}x{h}")
+            self.root.geometry(f"{min(w, vw)}x{min(h, vh)}")
         else:
-            self.root.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
+            # 上次的坐标可能已经落在屏幕外（拖出黑边后退出 / 多屏改单屏）：
+            # 先按原样摆一次，量出标题栏/边框占用的像素，再把整个可见外框夹回屏内；
+            # 负坐标（左/上方副屏）合法则原样保留
+            self.root.geometry(format_geometry(w, h, x, y))
+            try:
+                self.root.update_idletasks()
+                pads = window_frame_pads(self.root)
+            except Exception:
+                pads = (0, 0, 0, 0)
+            clamped = clamp_geometry(w, h, x, y, vrect, min_w, min_h, *pads)
+            if clamped is not None:
+                w, h, x, y = clamped
+            self.root.geometry(format_geometry(w, h, x, y))
 
         proto = self.load_setting("ui.protocol", "udp")
         self.var_proto.set(proto if proto in ("udp", "tcp", "tcpclient") else "udp")
@@ -4342,10 +4491,39 @@ class App:
         self.var_tc_cli_continuous.set(
             self.load_setting("tcpclient.continuous", "0") == "1")
 
+    def _save_geometry(self):
+        """保存窗口几何：规范坐标并夹回屏幕内，避免把越界坐标或 +- 写法写回 ini。"""
+        try:
+            state = self.root.state()
+        except Exception:
+            state = ""
+        if state == "iconic":
+            return          # 最小化时 geometry 不可靠，保留上次的记录
+        parsed = parse_geometry(self.root.geometry())
+        if parsed is None:
+            return
+        w, h, x, y = parsed
+        vrect = virtual_screen_rect()
+        if vrect is None:
+            vrect = (0, 0, max(1, self.root.winfo_screenwidth()),
+                     max(1, self.root.winfo_screenheight()))
+        pads = (0, 0, 0, 0)
+        if state == "normal":
+            try:
+                self.root.update_idletasks()
+                pads = window_frame_pads(self.root)
+            except Exception:
+                pads = (0, 0, 0, 0)
+        clamped = clamp_geometry(w, h, x, y, vrect, 200, 150, *pads)
+        if clamped is None:
+            return
+        w, h, x, y = clamped
+        self.save_setting("ui.geometry", format_geometry(w, h, x, y))
+
     def save_config(self):
         try:
             self.root.update_idletasks()
-            self.save_setting("ui.geometry", self.root.geometry())
+            self._save_geometry()
         except Exception:
             pass
         self.save_setting("ui.protocol", self.var_proto.get())

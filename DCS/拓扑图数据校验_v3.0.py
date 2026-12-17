@@ -63,6 +63,8 @@ try:
     import requests
     import pymysql
     from openpyxl import load_workbook, Workbook
+    from openpyxl.styles import Alignment
+    from openpyxl.utils import get_column_letter
 except Exception as e:
     _show_fatal(
         f"依赖库导入失败：\n{e}\n\n"
@@ -411,7 +413,7 @@ def parse_switch_port_rows(rows, line_label, src_name, station_default="", linen
         dev = cell(c_portdev)
         ip_raw = cell(c_portip)
         ips = split_ip_cell(ip_raw)
-        entries.append({"sw": sw["name"], "port": pid, "dev": dev,
+        entries.append({"sw": sw["name"], "sid": sid_s, "port": pid, "dev": dev,
                         "ip": ip_raw, "ips": ips, "row": row_no})
 
         if pid == "":
@@ -425,7 +427,9 @@ def parse_switch_port_rows(rows, line_label, src_name, station_default="", linen
                             "ips": ips, "ip_raw": ip_raw}
 
     for sw in switches.values():
-        if sw["ports"]:
+        # 文件里声明了 PortNum（端口总数）时保留原值，供自查校验端口号是否越界；
+        # 仅当 PortNum 列缺失/为空/非正数时，才用实际出现的最大端口号兜底。
+        if sw["ports"] and sw["port_num"] <= 0:
             mx = max(_port_sort(p)[1] for p in sw["ports"])
             try:
                 mx = int(mx)
@@ -834,9 +838,14 @@ def _check_ip_duplicates(rows, file, items):
         # 设备名做去空格、转大写归一，避免 "Firewall A (SUN)" 与 "Firewall A(SUN)" 误判
         devs = {re.sub(r"\s+", "", d).upper() for _, _, d, _ in uses if d}
         if len(devs) > 1:
-            detail = "；".join(f"{s}/端口{p}→{d or '(空)'}" for s, p, d, _ in uses)
+            uses = sorted(uses, key=lambda x: x[3])
+            parts = [f"{row}行 {s}/端口{p}→{d or '(空)'}"
+                     for s, p, d, row in uses]
+            detail = (f"{ip} 被不同设备使用：\n"
+                      + "\n".join(x + ("；" if i < len(parts) - 1 else "")
+                                  for i, x in enumerate(parts)))
             _sc_row(rows, file, uses[0][3], uses[0][0], uses[0][1],
-                    "IP 冲突", f"{ip} 被不同设备使用：{detail}", SC_WARN)
+                    "IP 冲突", detail, SC_WARN)
 
 
 def _check_flat(rows, path, data, kind_label):
@@ -882,6 +891,26 @@ def _check_flat(rows, path, data, kind_label):
             ip_items.append((sw, port, x, dev, row))
 
     # 交换机级检查
+    # 规则：不同的 SwitchID 不能使用相同的 SwitchName
+    name_ids = {}
+    for e in entries:
+        nm = clean_val(e.get("sw", ""))
+        sid = clean_val(e.get("sid", ""))
+        if not nm or sid == "":
+            continue
+        rec = name_ids.setdefault(nm.upper(), {"name": nm, "ids": {}})
+        rec["ids"].setdefault(sid, e.get("row", ""))
+    for key in sorted(name_ids):
+        rec = name_ids[key]
+        if len(rec["ids"]) > 1:
+            uses = sorted(rec["ids"].items(), key=lambda x: x[1])
+            parts = [f"{row}行 SwitchID={sid}" for sid, row in uses]
+            detail = (f"SwitchName {rec['name']} 对应不同 SwitchID：\n"
+                      + "\n".join(x + ("；" if i < len(parts) - 1 else "")
+                                  for i, x in enumerate(parts)))
+            _sc_row(rows, fname, uses[0][1], rec["name"], "",
+                    "交换机名重复", detail, SC_ERROR)
+
     seen_name = {}
     seen_swip = {}
     for key, sw in switches.items():
@@ -1171,11 +1200,16 @@ def _check_ip_plan(rows, path):
                     if len(groups) > 1:
                         first = sorted(groups)[0]
                         name, row_no = sorted(groups[first], key=lambda x: x[1])[0]
-                        pairs = "；".join(
-                            "、".join(d for d, _r in v) for _k, v in sorted(groups.items()))
+                        uses = []
+                        for _k, v in sorted(groups.items()):
+                            for d, rn in sorted(v, key=lambda x: x[1]):
+                                uses.append((rn, d))
+                        parts = [f"{rn}行 {d}" for rn, d in uses]
+                        detail = (f"{sheet}：{ip} 被交换机 {sw} 下的不同设备使用：\n"
+                                  + "\n".join(x + ("；" if i < len(parts) - 1 else "")
+                                              for i, x in enumerate(parts)))
                         _sc_row(rows, fname, row_no, sw, "", "IP 冲突",
-                                f"{sheet}：{ip} 被交换机 {sw} 下的不同设备使用：{pairs}",
-                                SC_WARN)
+                                detail, SC_WARN)
     finally:
         wb.close()
 
@@ -1458,86 +1492,157 @@ class NMSCompareApp:
                 pass
 
     def _build_ui(self):
-        # ===== 配置区 =====
-        top = ttk.LabelFrame(self.root, text="配置", padding=10)
-        top.pack(fill="x", padx=10, pady=5)
-        top.columnconfigure(1, weight=1)
-        top.columnconfigure(3, weight=1)
+        # ===== 整体布局：左侧控制栏 + 右侧标签页 =====
+        self.root.columnconfigure(0, weight=0, minsize=400)
+        self.root.columnconfigure(1, weight=0)
+        self.root.columnconfigure(2, weight=1)
+        self.root.rowconfigure(0, weight=1)
 
-        ttk.Label(top, text="版本:").grid(row=0, column=0, sticky="w", padx=5, pady=3)
-        self.version_combo = ttk.Combobox(top, textvariable=self.version_var,
+        left = ttk.Frame(self.root, width=400)
+        left.grid(row=0, column=0, sticky="nsew", padx=(10, 6), pady=10)
+        left.grid_propagate(False)
+        left.columnconfigure(0, weight=1)
+
+        # ----- 左侧：版本选择 -----
+        ver_box = ttk.LabelFrame(left, text="版本选择", padding=(10, 8))
+        ver_box.pack(fill="x", pady=(0, 8))
+        ver_box.columnconfigure(1, weight=1)
+        ttk.Label(ver_box, text="版本:").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        self.version_combo = ttk.Combobox(ver_box, textvariable=self.version_var,
                                           values=VERSIONS, state="readonly", width=16)
-        self.version_combo.grid(row=0, column=1, sticky="w", padx=5, pady=3)
+        self.version_combo.grid(row=0, column=1, sticky="we")
         self.version_combo.bind("<<ComboboxSelected>>", self._on_version_changed)
 
-        ttk.Label(top, text="API 基础地址:").grid(row=0, column=2, sticky="e", padx=5, pady=3)
-        ttk.Entry(top, textvariable=self.base_url_var).grid(
-            row=0, column=3, sticky="we", padx=5, pady=3)
+        # ----- 左侧：配置 -----
+        cfg = ttk.LabelFrame(left, text="配置", padding=(10, 8))
+        cfg.pack(fill="x", pady=(0, 8))
+        cfg.columnconfigure(1, weight=1)
+        cfg.columnconfigure(3, weight=1)
 
-        ttk.Label(top, text="数据库主机:").grid(row=1, column=0, sticky="w", padx=5, pady=3)
-        ttk.Entry(top, textvariable=self.db_host_var, width=20).grid(
-            row=1, column=1, sticky="w", padx=5, pady=3)
-        ttk.Label(top, text="端口:").grid(row=1, column=2, sticky="e", padx=5, pady=3)
-        ttk.Entry(top, textvariable=self.db_port_var, width=10).grid(
-            row=1, column=3, sticky="w", padx=5, pady=3)
+        ttk.Label(cfg, text="API基础地址:").grid(row=0, column=0, sticky="w",
+                                                padx=(0, 6), pady=3)
+        ttk.Entry(cfg, textvariable=self.base_url_var).grid(
+            row=0, column=1, columnspan=3, sticky="we", pady=3)
 
-        ttk.Label(top, text="数据库名:").grid(row=2, column=0, sticky="w", padx=5, pady=3)
-        ttk.Entry(top, textvariable=self.db_name_var, width=20).grid(
-            row=2, column=1, sticky="w", padx=5, pady=3)
-        ttk.Label(top, text="用户名:").grid(row=2, column=2, sticky="e", padx=5, pady=3)
-        ttk.Entry(top, textvariable=self.db_user_var, width=20).grid(
-            row=2, column=3, sticky="w", padx=5, pady=3)
+        ttk.Label(cfg, text="数据库主机:").grid(row=1, column=0, sticky="w",
+                                                padx=(0, 6), pady=3)
+        ttk.Entry(cfg, textvariable=self.db_host_var, width=12).grid(
+            row=1, column=1, sticky="we", padx=(0, 8), pady=3)
+        ttk.Label(cfg, text="数据库名:").grid(row=1, column=2, sticky="w",
+                                             padx=(0, 6), pady=3)
+        ttk.Entry(cfg, textvariable=self.db_name_var, width=12).grid(
+            row=1, column=3, sticky="we", pady=3)
 
-        ttk.Label(top, text="密码:").grid(row=3, column=0, sticky="w", padx=5, pady=3)
-        ttk.Entry(top, textvariable=self.db_pass_var, width=20, show="*").grid(
-            row=3, column=1, sticky="w", padx=5, pady=3)
+        ttk.Label(cfg, text="端口:").grid(row=2, column=0, sticky="w",
+                                         padx=(0, 6), pady=3)
+        ttk.Entry(cfg, textvariable=self.db_port_var, width=12).grid(
+            row=2, column=1, sticky="we", padx=(0, 8), pady=3)
+        ttk.Label(cfg, text="用户名:").grid(row=2, column=2, sticky="w",
+                                           padx=(0, 6), pady=3)
+        ttk.Entry(cfg, textvariable=self.db_user_var, width=12).grid(
+            row=2, column=3, sticky="we", pady=3)
 
-        # ===== 数据文件区（随版本变化） =====
-        self.file_frame = ttk.LabelFrame(self.root, text="数据文件", padding=8)
-        self.file_frame.pack(fill="x", padx=10, pady=3)
-        self.file_frame.columnconfigure(1, weight=1)
+        ttk.Label(cfg, text="密码:").grid(row=3, column=0, sticky="w",
+                                         padx=(0, 6), pady=3)
+        ttk.Entry(cfg, textvariable=self.db_pass_var, width=12, show="*").grid(
+            row=3, column=1, sticky="we", padx=(0, 8), pady=3)
+        ttk.Button(cfg, text="连接", command=self._test_db_connection, width=8).grid(
+            row=3, column=2, columnspan=2, sticky="e", pady=3)
+
+        # ----- 左侧：文件（随版本变化） -----
+        self.file_frame = ttk.LabelFrame(left, text="文件", padding=(10, 8))
+        self.file_frame.pack(fill="x", pady=(0, 8))
         self._build_file_area()
 
-        # ===== 按钮 =====
-        btn = ttk.Frame(self.root)
-        btn.pack(fill="x", padx=10, pady=5)
-        ttk.Button(btn, text="① 加载站点", command=self._load_stations_thread).pack(side="left", padx=5)
-        ttk.Button(btn, text="② 加载数据", command=self._load_data_thread).pack(side="left", padx=5)
-        ttk.Button(btn, text="③ 开始比对", command=self._start_compare_thread).pack(side="left", padx=5)
-        ttk.Button(btn, text="自查文件",   command=self._selfcheck_thread).pack(side="left", padx=5)
-        ttk.Button(btn, text="导出当前显示", command=self._export_results).pack(side="left", padx=5)
-        ttk.Button(btn, text="清空日志",   command=self._clear_log).pack(side="left", padx=5)
-        ttk.Button(btn, text="重置缓存",   command=self._reset_registry).pack(side="right", padx=5)
+        # ----- 左侧：操作按钮 -----
+        btn = ttk.Frame(left)
+        btn.pack(fill="x", pady=(2, 8))
+        btn.columnconfigure(0, weight=1)
+        btn.columnconfigure(1, weight=1)
+        ttk.Button(btn, text="加载站点", command=self._load_stations_thread).grid(
+            row=0, column=0, sticky="we", padx=(0, 4), pady=3)
+        ttk.Button(btn, text="加载数据", command=self._load_data_thread).grid(
+            row=0, column=1, sticky="we", padx=(4, 0), pady=3)
+        ttk.Button(btn, text="自查文件", command=self._selfcheck_thread).grid(
+            row=1, column=0, sticky="we", padx=(0, 4), pady=3)
+        ttk.Button(btn, text="开始比对", command=self._start_compare_thread).grid(
+            row=1, column=1, sticky="we", padx=(4, 0), pady=3)
 
-        # ===== 显示过滤勾选区 =====
-        filt = ttk.LabelFrame(self.root, text="显示过滤（影响界面显示与导出）", padding=6)
-        filt.pack(fill="x", padx=10, pady=3)
+        # ----- 左侧底部：进度条与状态 -----
+        bottom = ttk.Frame(left)
+        bottom.pack(side="bottom", fill="x")
+        ttk.Label(bottom, text="进度条").pack(anchor="w")
+        self.progress = ttk.Progressbar(bottom, mode="determinate")
+        self.progress.pack(fill="x", pady=(2, 4))
+        status_row = ttk.Frame(bottom)
+        status_row.pack(fill="x")
+        self.status_label = ttk.Label(status_row, textvariable=self.status_var,
+                                      wraplength=270, justify="left")
+        self.status_label.pack(side="left", fill="x", expand=True)
+        ttk.Button(status_row, text="重置缓存", command=self._reset_registry).pack(side="right")
+
+        # 左右分隔线
+        ttk.Separator(self.root, orient="vertical").grid(
+            row=0, column=1, sticky="ns", pady=6)
+
+        # ===== 右侧标签页 =====
+        right = ttk.Frame(self.root)
+        right.grid(row=0, column=2, sticky="nsew", padx=(6, 10), pady=10)
+        right.rowconfigure(0, weight=1)
+        right.columnconfigure(0, weight=1)
+
+        nb = ttk.Notebook(right)
+        nb.grid(row=0, column=0, sticky="nsew")
+
+        f1 = ttk.Frame(nb); nb.add(f1, text="日志")
+        log_bar = ttk.Frame(f1)
+        log_bar.pack(fill="x", padx=4, pady=(4, 0))
+        ttk.Button(log_bar, text="清空日志", command=self._clear_log).pack(side="left")
+        self.log_text = scrolledtext.ScrolledText(f1, wrap="word")
+        self.log_text.pack(fill="both", expand=True, padx=4, pady=4)
+
+        f2 = ttk.Frame(nb); nb.add(f2, text="站点列表")
+        self.station_tree = ttk.Treeview(f2, columns=("no", "name"), show="headings")
+        self.station_tree.heading("no", text="站点编号")
+        self.station_tree.heading("name", text="站点名称")
+        self.station_tree.column("no", width=140)
+        self.station_tree.column("name", width=320)
+        s2vsb = ttk.Scrollbar(f2, orient="vertical", command=self.station_tree.yview)
+        self.station_tree.configure(yscrollcommand=s2vsb.set)
+        s2vsb.pack(side="right", fill="y")
+        self.station_tree.pack(side="left", fill="both", expand=True, padx=4, pady=4)
+
+        f3 = ttk.Frame(nb); nb.add(f3, text="比对结果")
+
+        # ----- 显示过滤勾选区（放在比对结果页内） -----
+        filt = ttk.LabelFrame(f3, text="显示过滤（影响界面显示与导出）", padding=6)
+        filt.pack(fill="x", padx=4, pady=(6, 3))
 
         ttk.Checkbutton(filt, text="显示成功（一致）", variable=self.show_success_var,
-                        command=self._refresh_view).pack(side="left", padx=8)
-        ttk.Separator(filt, orient="vertical").pack(side="left", fill="y", padx=5)
+                        command=self._refresh_view).pack(side="left", padx=6)
+        ttk.Separator(filt, orient="vertical").pack(side="left", fill="y", padx=4)
         ttk.Checkbutton(filt, text="显示失败", variable=self.show_fail_var,
-                        command=self._refresh_view).pack(side="left", padx=8)
+                        command=self._refresh_view).pack(side="left", padx=6)
         ttk.Checkbutton(filt, text="└ 值不一致", variable=self.show_mismatch_var,
-                        command=self._refresh_view).pack(side="left", padx=8)
+                        command=self._refresh_view).pack(side="left", padx=6)
         ttk.Checkbutton(filt, text="└ JSON 缺失", variable=self.show_missing_json_var,
-                        command=self._refresh_view).pack(side="left", padx=8)
+                        command=self._refresh_view).pack(side="left", padx=6)
         ttk.Checkbutton(filt, text="└ 文件缺失", variable=self.show_missing_excel_var,
-                        command=self._refresh_view).pack(side="left", padx=8)
+                        command=self._refresh_view).pack(side="left", padx=6)
         ttk.Checkbutton(filt, text="└ 错误", variable=self.show_error_var,
-                        command=self._refresh_view).pack(side="left", padx=8)
+                        command=self._refresh_view).pack(side="left", padx=6)
         ttk.Checkbutton(filt, text="└ 端口重复", variable=self.show_duplicate_var,
-                        command=self._refresh_view).pack(side="left", padx=8)
+                        command=self._refresh_view).pack(side="left", padx=6)
         ttk.Checkbutton(filt, text="└ IP格式错误", variable=self.show_invalid_ip_var,
-                        command=self._refresh_view).pack(side="left", padx=8)
+                        command=self._refresh_view).pack(side="left", padx=6)
 
         ttk.Button(filt, text="全选", command=self._select_all_filters).pack(side="right", padx=3)
         ttk.Button(filt, text="仅失败", command=self._only_fail_filters).pack(side="right", padx=3)
         ttk.Button(filt, text="仅成功", command=self._only_success_filters).pack(side="right", padx=3)
 
-        # ===== 条件筛选栏（关键字 / 站点 / 交换机 / 对比项） =====
-        cf = ttk.LabelFrame(self.root, text="条件筛选（与上方勾选叠加，导出跟随）", padding=6)
-        cf.pack(fill="x", padx=10, pady=3)
+        # ----- 条件筛选栏（关键字 / 站点 / 交换机 / 对比项） -----
+        cf = ttk.LabelFrame(f3, text="条件筛选（与上方勾选叠加，导出跟随）", padding=6)
+        cf.pack(fill="x", padx=4, pady=3)
 
         ttk.Label(cf, text="关键字").pack(side="left", padx=(2, 2))
         ttk.Entry(cf, textvariable=self.filter_kw_var, width=26).pack(side="left", padx=(0, 12))
@@ -1560,42 +1665,30 @@ class NMSCompareApp:
             values=[FILTER_ALL_TYPE], width=14)
         self.cb_type.pack(side="left", padx=(0, 12))
 
+        ttk.Button(cf, text="导出当前显示", command=self._export_results).pack(side="right", padx=3)
         ttk.Button(cf, text="清空筛选", command=self._clear_filters).pack(side="right", padx=3)
 
-        # ===== 进度 =====
-        self.progress = ttk.Progressbar(self.root, mode="determinate")
-        self.progress.pack(fill="x", padx=10, pady=(5, 0))
-        ttk.Label(self.root, textvariable=self.status_var).pack(anchor="w", padx=10)
+        # ----- 统计与表格 -----
+        self.summary_var = tk.StringVar(value="比对结果：尚未执行")
+        ttk.Label(f3, text="提示：双击单元格可查看完整内容", foreground="#666").pack(
+            side="bottom", anchor="w", padx=4, pady=(0, 2))
+        ttk.Label(f3, textvariable=self.summary_var).pack(
+            side="bottom", anchor="w", padx=4, pady=(2, 0))
 
-        # ===== 标签页 =====
-        nb = ttk.Notebook(self.root)
-        nb.pack(fill="both", expand=True, padx=10, pady=5)
-
-        f1 = ttk.Frame(nb); nb.add(f1, text="日志")
-        self.log_text = scrolledtext.ScrolledText(f1, wrap="word")
-        self.log_text.pack(fill="both", expand=True)
-
-        f2 = ttk.Frame(nb); nb.add(f2, text="站点列表")
-        self.station_tree = ttk.Treeview(f2, columns=("no", "name"), show="headings")
-        self.station_tree.heading("no", text="站点编号")
-        self.station_tree.heading("name", text="站点名称")
-        self.station_tree.column("no", width=140)
-        self.station_tree.column("name", width=320)
-        self.station_tree.pack(fill="both", expand=True)
-
-        f3 = ttk.Frame(nb); nb.add(f3, text="比对结果")
+        table3 = ttk.Frame(f3)
+        table3.pack(fill="both", expand=True, padx=4, pady=(0, 4))
         rcols = ("station", "switch", "port", "type", "excel", "json", "status")
         headers = ["站点", "交换机", "端口", "对比项", "文件值", "接口值", "结果"]
         widths = [110, 200, 60, 110, 250, 250, 100]
-        self.result_tree = ttk.Treeview(f3, columns=rcols, show="headings")
+        self.result_tree = ttk.Treeview(table3, columns=rcols, show="headings")
         for c, h, w in zip(rcols, headers, widths):
             self.result_tree.heading(c, text=h,
                                      command=lambda col=c: self._sort_by(col))
             self.result_tree.column(c, width=w, anchor="w")
-        vsb = ttk.Scrollbar(f3, orient="vertical", command=self.result_tree.yview)
+        vsb = ttk.Scrollbar(table3, orient="vertical", command=self.result_tree.yview)
         self.result_tree.configure(yscrollcommand=vsb.set)
         vsb.pack(side="right", fill="y")
-        self.result_tree.pack(fill="both", expand=True)
+        self.result_tree.pack(side="left", fill="both", expand=True)
 
         self.result_tree.tag_configure(ST_SUCCESS,       background="#e6ffe6")
         self.result_tree.tag_configure(ST_MISMATCH,      background="#ffd9d9")
@@ -1605,14 +1698,11 @@ class NMSCompareApp:
         self.result_tree.tag_configure(ST_DUPLICATE,     background="#ff4d4d", foreground="#ffffff")
         self.result_tree.tag_configure(ST_INVALID_IP,    background="#ffc000", foreground="#4d2600")
 
-        self.summary_var = tk.StringVar(value="比对结果：尚未执行")
-        ttk.Label(self.root, textvariable=self.summary_var).pack(anchor="w", padx=10, pady=(0, 5))
-
         # ===== 自查结果页 =====
         f4 = ttk.Frame(nb); nb.add(f4, text="自查结果")
 
         bar = ttk.Frame(f4)
-        bar.pack(fill="x", pady=3)
+        bar.pack(fill="x", padx=4, pady=(6, 3))
         ttk.Button(bar, text="自查当前文件", command=self._selfcheck_thread).pack(side="left", padx=3)
         ttk.Button(bar, text="导出自查结果", command=self._export_selfcheck).pack(side="left", padx=3)
         ttk.Button(bar, text="清空自查结果", command=self._clear_selfcheck).pack(side="left", padx=3)
@@ -1622,18 +1712,32 @@ class NMSCompareApp:
         scols = ("no", "file", "row", "switch", "port", "item", "detail", "level")
         sheaders = ["#", "文件", "行", "交换机", "端口", "检查项", "详情", "级别"]
         swidths = [50, 190, 55, 190, 55, 120, 480, 60]
-        self.sc_tree = ttk.Treeview(f4, columns=scols, show="headings")
+        # 自查表用独立样式，行高按详情里最多的换行行数动态调整（见 _apply_sc_rowheight）
+        try:
+            ttk.Style().configure("Sc.Treeview", rowheight=24)
+        except Exception:
+            pass
+        ttk.Label(f4, text="提示：双击单元格可查看完整内容", foreground="#666").pack(
+            side="bottom", anchor="w", padx=4, pady=(0, 2))
+        table4 = ttk.Frame(f4)
+        table4.pack(fill="both", expand=True, padx=4, pady=(0, 4))
+        self.sc_tree = ttk.Treeview(table4, columns=scols, show="headings",
+                                    style="Sc.Treeview")
         for c, h, w in zip(scols, sheaders, swidths):
             self.sc_tree.heading(c, text=h)
             self.sc_tree.column(c, width=w, anchor="w")
-        svsb = ttk.Scrollbar(f4, orient="vertical", command=self.sc_tree.yview)
+        svsb = ttk.Scrollbar(table4, orient="vertical", command=self.sc_tree.yview)
         self.sc_tree.configure(yscrollcommand=svsb.set)
         svsb.pack(side="right", fill="y")
-        self.sc_tree.pack(fill="both", expand=True)
+        self.sc_tree.pack(side="left", fill="both", expand=True)
 
         self.sc_tree.tag_configure("err",  background="#ffd9d9")
         self.sc_tree.tag_configure("warn", background="#ffe9b3")
         self.sc_tree.tag_configure("info", background="#d9e6ff")
+
+        # 双击单元格弹窗查看完整内容
+        self._bind_cell_detail(self.result_tree, rcols)
+        self._bind_cell_detail(self.sc_tree, scols)
 
         self.notebook = nb
 
@@ -1644,6 +1748,125 @@ class NMSCompareApp:
                 var.trace_add("write", self._schedule_refresh)
             except Exception:
                 pass
+
+    def _bind_cell_detail(self, tree, columns):
+        """绑定双击单元格：弹窗显示该单元格的完整内容。"""
+        tree.bind("<Double-1>",
+                  lambda e, t=tree, cols=columns: self._show_cell_detail(e, t, cols))
+
+    def _show_cell_detail(self, event, tree, columns):
+        try:
+            if tree.identify_region(event.x, event.y) != "cell":
+                return
+            rowid = tree.identify_row(event.y)
+            colid = tree.identify_column(event.x)
+            if not rowid or not colid.startswith("#"):
+                return
+            idx = int(colid[1:]) - 1
+            if idx < 0 or idx >= len(columns):
+                return
+            col = columns[idx]
+            val = tree.set(rowid, col)
+            if val is None:
+                return
+            val = str(val)
+            if not val.strip():
+                return
+            try:
+                title = tree.heading(col, "text") or col
+            except Exception:
+                title = col
+            title = str(title).replace(" ▼", "").replace(" ▲", "")
+            self._cell_detail_popup(title, val)
+        except Exception:
+            pass
+        return "break"
+
+    def _cell_detail_popup(self, title, content):
+        """只读弹窗：自动折行显示完整内容，可选中/复制，Esc 或关闭按钮退出。"""
+        try:
+            old = getattr(self, "_detail_win", None)
+            if old is not None:
+                try:
+                    if old.winfo_exists():
+                        old.destroy()
+                except Exception:
+                    pass
+
+            win = tk.Toplevel(self.root)
+            self._detail_win = win
+            win.title(f"单元格内容 - {title}")
+            win.transient(self.root)
+
+            frm = ttk.Frame(win, padding=8)
+            frm.pack(fill="both", expand=True)
+
+            # 根据内容长度估算初始窗口大小
+            n = len(content)
+            has_nl = "\n" in content
+            if n <= 40 and not has_nl:
+                w, h, txt_h = 380, 150, 2
+            elif n <= 140 and not has_nl:
+                w, h, txt_h = 500, 200, 4
+            else:
+                w, h, txt_h = 640, 340, 12
+            try:
+                sw = self.root.winfo_screenwidth()
+                sh = self.root.winfo_screenheight()
+                w = min(w, max(320, sw - 80))
+                h = min(h, max(160, sh - 120))
+            except Exception:
+                pass
+
+            txt_frame = ttk.Frame(frm)
+            txt_frame.pack(fill="both", expand=True)
+            sb = ttk.Scrollbar(txt_frame, orient="vertical")
+            txt = tk.Text(txt_frame, wrap="word", relief="solid", borderwidth=1,
+                          padx=8, pady=6, height=txt_h, width=1,
+                          yscrollcommand=sb.set)
+            sb.configure(command=txt.yview)
+            sb.pack(side="right", fill="y")
+            txt.pack(side="left", fill="both", expand=True)
+            txt.insert("1.0", content)
+            txt.configure(state="disabled")
+
+            btn_bar = ttk.Frame(frm)
+            btn_bar.pack(fill="x", pady=(8, 0))
+            copied_var = tk.StringVar(value="")
+
+            def do_copy():
+                try:
+                    self.root.clipboard_clear()
+                    self.root.clipboard_append(content)
+                    self.root.update_idletasks()
+                    copied_var.set("已复制到剪贴板")
+                except Exception:
+                    copied_var.set("复制失败")
+
+            ttk.Button(btn_bar, text="复制", command=do_copy).pack(side="left")
+            ttk.Label(btn_bar, textvariable=copied_var).pack(side="left", padx=8)
+            ttk.Button(btn_bar, text="关闭", command=win.destroy).pack(side="right")
+            win.bind("<Escape>", lambda e: win.destroy())
+
+            try:
+                win.update_idletasks()
+                rx = self.root.winfo_rootx()
+                ry = self.root.winfo_rooty()
+                rw = max(1, self.root.winfo_width())
+                rh = max(1, self.root.winfo_height())
+                x = rx + max(0, (rw - w) // 2)
+                y = ry + max(0, (rh - h) // 3)
+                win.geometry(f"{w}x{h}+{x}+{y}")
+            except Exception:
+                win.geometry(f"{w}x{h}")
+
+            try:
+                win.grab_set()
+                win.focus_set()
+            except Exception:
+                pass
+        except Exception:
+            pass
 
     def _schedule_refresh(self, *_args):
         """筛选输入防抖：200ms 内的连续输入只刷新一次。"""
@@ -1661,37 +1884,42 @@ class NMSCompareApp:
     def _build_file_area(self):
         for w in self.file_frame.winfo_children():
             w.destroy()
-        self.file_frame.columnconfigure(1, weight=1)
+        self.file_frame.columnconfigure(0, weight=1)
+        self.file_frame.columnconfigure(1, weight=0)
 
         ver = self.version_var.get()
-        self.file_frame.configure(text=f"数据文件（{ver}）")
+        r = 0
 
-        def add_row(r, label, var, title, ftypes, auto_load=False):
-            ttk.Label(self.file_frame, text=label).grid(row=r, column=0, sticky="w", padx=5, pady=3)
+        def add_row(label, var, title, ftypes, auto_load=False):
+            nonlocal r
+            ttk.Label(self.file_frame, text=label, wraplength=345).grid(
+                row=r, column=0, columnspan=2, sticky="w", padx=2, pady=(4, 1))
+            r += 1
             ttk.Entry(self.file_frame, textvariable=var).grid(
-                row=r, column=1, sticky="we", padx=5, pady=3)
+                row=r, column=0, sticky="we", padx=(2, 4), pady=(0, 3))
             ttk.Button(self.file_frame, text="浏览...",
                        command=lambda: self._browse(var, title, ftypes, auto_load)).grid(
-                row=r, column=2, sticky="e", padx=5, pady=3)
+                row=r, column=1, sticky="e", padx=(0, 2), pady=(0, 3))
+            r += 1
 
         if ver == VER_TOPOLOGY:
-            add_row(0, "拓扑表 Excel:", self.topo_path_var, "选择拓扑表 Excel",
+            add_row("拓扑表 Excel:", self.topo_path_var, "选择拓扑表 Excel",
                     [("Excel 文件", "*.xlsx")], auto_load=True)
         elif ver == VER_DCS1:
-            add_row(0, "配置文件 NEConfigData.ini:", self.ne_path_var, "选择 NEConfigData.ini",
+            add_row("配置文件 NEConfigData.ini:", self.ne_path_var, "选择 NEConfigData.ini",
                     [("INI 文件", "*.ini"), ("所有文件", "*.*")])
-            add_row(1, "端口关系 SwitchAndPortRelationConfigData.ini:", self.rel_path_var,
+            add_row("端口关系 SwitchAndPortRelationConfigData.ini:", self.rel_path_var,
                     "选择 SwitchAndPortRelationConfigData.ini",
                     [("INI 文件", "*.ini"), ("所有文件", "*.*")])
-            add_row(2, "IP 地址规划表（可选）:", self.ip_path_var, "选择 IP地址规划表",
+            add_row("IP 地址规划表（可选）:", self.ip_path_var, "选择 IP地址规划表",
                     [("Excel 文件", "*.xlsx")])
         elif ver == VER_DCS34:
-            add_row(0, "NMSConfig.INI:", self.nms_path_var, "选择 NMSConfig.INI",
+            add_row("NMSConfig.INI:", self.nms_path_var, "选择 NMSConfig.INI",
                     [("INI 文件", "*.ini"), ("所有文件", "*.*")])
         else:
-            add_row(0, "正线 xlsx:", self.disney_main_var, "选择正线 DCS 数据表",
+            add_row("正线 xlsx:", self.disney_main_var, "选择正线 DCS 数据表",
                     [("Excel 文件", "*.xlsx")])
-            add_row(1, "试车线 xlsx:", self.disney_shd_var, "选择试车线 DCS 数据表",
+            add_row("试车线 xlsx:", self.disney_shd_var, "选择试车线 DCS 数据表",
                     [("Excel 文件", "*.xlsx")])
 
     def _on_version_changed(self, event=None):
@@ -1979,6 +2207,43 @@ class NMSCompareApp:
         messagebox.showinfo("提示", "已清空缓存，重启程序后生效")
 
     # ---------- 站点 ----------
+    def _test_db_connection(self):
+        """连接按钮：用当前配置区参数测试数据库连接。"""
+        if self._running:
+            messagebox.showwarning("提示", "当前有任务正在执行")
+            return
+        threading.Thread(target=self._do_test_db_connection, daemon=True).start()
+
+    def _do_test_db_connection(self):
+        self._running = True
+        try:
+            self._set_status("正在测试数据库连接...")
+            self._log("测试数据库连接 ...")
+            conn = pymysql.connect(
+                host=self.db_host_var.get().strip(),
+                port=int(self.db_port_var.get().strip() or "3306"),
+                user=self.db_user_var.get().strip(),
+                password=self.db_pass_var.get().strip(),
+                database=self.db_name_var.get().strip(),
+                charset="utf8mb4",
+                connect_timeout=5,
+            )
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("select 1")
+                    cur.fetchone()
+            finally:
+                conn.close()
+            self._log("数据库连接成功")
+            self._set_status("数据库连接成功")
+            self._ui(messagebox.showinfo, "连接成功", "数据库连接成功")
+        except Exception as e:
+            self._log(f"数据库连接失败：{e}")
+            self._set_status("数据库连接失败")
+            self._ui(messagebox.showerror, "连接失败", str(e))
+        finally:
+            self._running = False
+
     def _load_stations_thread(self):
         if self._running:
             messagebox.showwarning("提示", "当前有任务正在执行")
@@ -2932,6 +3197,7 @@ class NMSCompareApp:
                             values=(idx, r["file"], r["row"], r["switch"],
                                     r["port"], r["item"], r["detail"], r["level"]),
                             tags=((tag,) if tag else ()))
+                    self._apply_sc_rowheight(rows)
                 except Exception:
                     pass
             self._ui(_fill)
@@ -2954,6 +3220,30 @@ class NMSCompareApp:
         finally:
             self._running = False
 
+    def _apply_sc_rowheight(self, rows):
+        """自查表按详情中的最大行数调整整表行高，避免多行详情只显示第一行。
+
+        ttk.Treeview 的行高是整表统一的，不能按行单独设置，因此取当前结果里
+        详情换行最多的行数；上限 8 行，超出部分可双击弹窗查看完整内容。
+        """
+        max_lines = 1
+        for r in rows or []:
+            detail = str(r.get("detail", "") or "")
+            max_lines = max(max_lines, detail.count("\n") + 1)
+        max_lines = min(max_lines, 8)
+        try:
+            from tkinter import font as tkfont
+            lh = tkfont.nametofont("TkDefaultFont").metrics("linespace")
+            if not lh or lh < 10:
+                lh = 18
+        except Exception:
+            lh = 18
+        rh = max(24, max_lines * lh + 6)
+        try:
+            ttk.Style().configure("Sc.Treeview", rowheight=rh)
+        except Exception:
+            pass
+
     def _clear_selfcheck(self):
         self.sc_results = []
         try:
@@ -2961,6 +3251,7 @@ class NMSCompareApp:
                 self.sc_tree.delete(i)
         except Exception:
             pass
+        self._apply_sc_rowheight([])
         self.sc_summary_var.set("自查结果：尚未执行")
 
     def _export_selfcheck(self):
@@ -2992,6 +3283,14 @@ class NMSCompareApp:
                 for r in self.sc_results:
                     ws.append([r["file"], r["row"], r["switch"], r["port"],
                                r["item"], r["detail"], r["level"]])
+                widths = [26, 7, 26, 7, 18, 72, 7]
+                for ci, wd in enumerate(widths, 1):
+                    ws.column_dimensions[get_column_letter(ci)].width = wd
+                align = Alignment(wrap_text=True, vertical="top")
+                for row in ws.iter_rows(min_row=1, max_row=ws.max_row,
+                                        max_col=len(headers)):
+                    for cell in row:
+                        cell.alignment = align
                 wb.save(p)
                 wb.close()
             self._log(f"自查结果已导出（{len(self.sc_results)} 条）：{p}")
