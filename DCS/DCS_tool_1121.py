@@ -1667,7 +1667,7 @@ class NMSApp(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        self.title("DCS协议报文工具 v3.4（Disney 单文件版 + 端口状态面板）")
+        self.title("DCS协议报文工具 v3.4")
         self.set_window_icon()
 
         # 窗口尺寸按「桌面可用工作区」自适应，避免超出屏幕 / 被任务栏遮挡（不改变界面布局）

@@ -370,9 +370,7 @@ def parse_switch_port_rows(rows, line_label, src_name, station_default="", linen
 
     switches = {}
     entries = []
-    dups = []
-    seen_port = {}
-    seen_sw_name = {}
+    port_occ = {}
 
     for ri in range(header_idx + 1, len(rows)):
         row = rows[ri]
@@ -420,15 +418,19 @@ def parse_switch_port_rows(rows, line_label, src_name, station_default="", linen
         if pid == "":
             continue
         pkey = (sid_s, pid)
-        if pkey in seen_port:
-            dups.append({"sw": sw["name"], "sid": sid_s, "port": pid,
-                         "row": row_no, "dev": dev,
-                         "first_row": seen_port[pkey], "first_sw": seen_sw_name.get(pkey, "")})
+        port_occ.setdefault(pkey, []).append(
+            {"row": row_no, "sw": sw["name"], "dev": dev})
+        if len(port_occ[pkey]) > 1:
+            # 重复端口：保留首次出现的记录，其余仅用于自查详情列出
             continue
-        seen_port[pkey] = row_no
-        seen_sw_name[pkey] = sw["name"]
         sw["ports"][pid] = {"dev": dev, "ip": ips[0] if ips else "",
                             "ips": ips, "ip_raw": ip_raw}
+
+    dups = []
+    for (sid_s, pid), occ in port_occ.items():
+        if len(occ) > 1:
+            dups.append({"sid": sid_s, "port": pid, "sw": occ[0]["sw"],
+                         "row": occ[0]["row"], "items": occ})
 
     for sw in switches.values():
         # 文件里声明了 PortNum（端口总数）时保留原值，供自查校验端口号是否越界；
@@ -654,8 +656,11 @@ def parse_relation_ini(path):
     return {"src": src, "sections": sections, "order": order}
 
 
-def parse_ip_plan_xlsx(path):
-    """解析 IP地址规划表：返回 {(交换机名大写, 端口int): [ip, ...]}
+def parse_ip_plan_records(path):
+    """解析 IP地址规划表，返回记录列表：
+        {"sw": 交换机名, "sheet": 表名, "row": 行号, "port_raw": 原始端口,
+         "port": int 或 None（非纯数字端口，如 G3 / 1-1 / 2-3（光））,
+         "equip": Equipment 设备名, "ips": [ip, ...]}
 
     每张车站表的结构：
         行1: HostName | SW-XXX-RED | IP Address ...   HostName | SW-XXX-BLUE | ...
@@ -663,17 +668,11 @@ def parse_ip_plan_xlsx(path):
         行3+: 设备名 | 端口号(可能带「（光）」) | IP(可能带「（OMC）」) | ...
     端口为空但 IP 有值的行视为上一个端口的续行（多 IP）。
     """
-    result = {}
-
-    def _add(key, ips):
-        lst = result.setdefault(key, [])
-        for ip in ips:
-            if ip not in lst:
-                lst.append(ip)
-
+    records = []
     wb = load_workbook(path, read_only=True, data_only=True)
     try:
         for ws in wb.worksheets:
+            sheet = ws.title.strip()
             rows = [[clean_val(c) for c in r] for r in ws.iter_rows(values_only=True)]
             if not rows:
                 continue
@@ -702,10 +701,11 @@ def parse_ip_plan_xlsx(path):
                 if hdr >= len(rows):
                     continue
 
-                pcol = None
-                icol = None
-                for cj in range(ci, min(ci + 4, len(rows[hdr]))):
+                pcol = icol = ecol = None
+                for cj in range(ci, min(ci + 5, len(rows[hdr]))):
                     h = rows[hdr][cj].upper()
+                    if h == "EQUIPMENT":
+                        ecol = cj
                     if h == "PORT":
                         pcol = cj
                     elif pcol is not None and icol is None and "IP" in h:
@@ -714,6 +714,8 @@ def parse_ip_plan_xlsx(path):
                     continue
                 if icol is None:
                     icol = pcol + 1
+                if ecol is None:
+                    ecol = max(0, pcol - 1)
 
                 # 区块结束行 = 下一个位于表头之后的 HostName 锚点
                 end = len(rows)
@@ -722,29 +724,124 @@ def parse_ip_plan_xlsx(path):
                         end = rj2
                         break
 
-                last_port = None
+                last_rec = None
                 for rj in range(hdr + 1, end):
                     r = rows[rj]
                     pv = r[pcol] if pcol < len(r) else ""
                     iv = r[icol] if icol < len(r) else ""
+                    ev = r[ecol] if ecol < len(r) else ""
                     if not pv and not iv:
                         continue
                     if not pv:
                         # 续行：只有 IP，归属上一个端口（多 IP 设备）
-                        if last_port is not None:
-                            _add((sw.upper(), last_port), extract_ips(iv))
+                        if last_rec is not None:
+                            for ip in extract_ips(iv):
+                                if ip not in last_rec["ips"]:
+                                    last_rec["ips"].append(ip)
                         continue
-                    # 只认纯数字端口（可带「（光）」后缀）；
-                    # ATS/MSS 的 G1、1-1 这类端口名与 DCS1 的端口号体系不同，直接跳过
+                    # 纯数字端口（可带「（光）」后缀）可直接按端口号匹配；
+                    # G3、1-1、2-3（光）等槽位端口 port 记为 None，后续按设备名匹配
                     m = re.match(r"^(\d+)\s*(?:[（(]\s*光\s*[）)])?$", pv)
-                    if not m:
-                        last_port = None
-                        continue
-                    last_port = int(m.group(1))
-                    _add((sw.upper(), last_port), extract_ips(iv))
+                    rec = {
+                        "sw": sw,
+                        "sheet": sheet,
+                        "row": rj + 1,
+                        "port_raw": pv,
+                        "port": int(m.group(1)) if m else None,
+                        "equip": ev,
+                        "ips": extract_ips(iv),
+                    }
+                    records.append(rec)
+                    last_rec = rec
     finally:
         wb.close()
+    return records
+
+
+def parse_ip_plan_xlsx(path):
+    """解析 IP地址规划表：返回 {(交换机名大写, 端口int): [ip, ...]}（仅纯数字端口）。"""
+    result = {}
+    for rec in parse_ip_plan_records(path):
+        if rec["port"] is None:
+            continue
+        key = (rec["sw"].upper(), rec["port"])
+        lst = result.setdefault(key, [])
+        for ip in rec["ips"]:
+            if ip not in lst:
+                lst.append(ip)
     return result
+
+
+def canon_switch_name(name):
+    """交换机名归一：去掉站码中多余的 Z（如 SW-BSZ-RED 与 SW-BS-RED 视为同一台）。"""
+    parts = clean_val(name).upper().split("-")
+    if len(parts) >= 3 and parts[0] == "SW":
+        parts[1] = parts[1].replace("Z", "")
+    return "-".join(parts)
+
+
+_DEV_KEYWORDS = ("ATS", "控制", "信号", "维修")
+
+
+def _norm_dev_name(s):
+    s = clean_val(s).upper()
+    return re.sub(r"[\s\-_（）()/／]", "", s)
+
+
+def _dev_name_variants(s):
+    """设备名归一后的变体集合（去掉 ATS/控制/信号/维修 等修饰词）。"""
+    out = {s}
+    for kw in _DEV_KEYWORDS:
+        for x in list(out):
+            if kw in x:
+                out.add(x.replace(kw, ""))
+    return {x for x in out if x}
+
+
+_DEV_TYPE_WORDS = ("打印机", "防火墙", "服务器")
+
+
+def _dev_match_score(a_vars, b_vars):
+    """设备名匹配打分：完全相等 > 变体相等 > 包含（取最长公共片段长度）。"""
+    if a_vars & b_vars:
+        return (3, 100)
+    best = 0
+    for a in a_vars:
+        for b in b_vars:
+            if a and b and (a in b or b in a):
+                # 一方带“打印机/防火墙/服务器”而另一方不带，视为不同设备，不做包含匹配
+                if any((w in a) != (w in b) for w in _DEV_TYPE_WORDS):
+                    continue
+                L = min(len(a), len(b))
+                if L >= 2:
+                    best = max(best, L)
+    return (1, best) if best else None
+
+
+def match_equip_to_port(equip, ports):
+    """按规划表 Equipment 名在端口关系 {端口: 设备名} 中找唯一匹配端口。
+
+    找不到或匹配到多个端口（无法唯一确定）时返回 None。
+    """
+    eq_vars = _dev_name_variants(_norm_dev_name(equip))
+    if not eq_vars:
+        return None
+    scored = []
+    for pid, dev in ports.items():
+        dv = _dev_name_variants(_norm_dev_name(dev))
+        if not dv:
+            continue
+        sc = _dev_match_score(eq_vars, dv)
+        if sc:
+            scored.append((sc, pid))
+    if not scored:
+        return None
+    scored.sort(reverse=True)
+    top = scored[0][0]
+    tops = [pid for sc, pid in scored if sc == top]
+    if len(tops) == 1:
+        return tops[0]
+    return None
 
 
 # ============================================================
@@ -827,6 +924,70 @@ def _sc_row(rows, file, row, sw, port, item, detail, level):
     })
 
 
+def _row_sort_key(r):
+    try:
+        return (0, int(float(r)))
+    except Exception:
+        return (1, str(r))
+
+
+def _fmt_rows_join(rows):
+    """把多个行号合并成 33/45/78 形式（按行号数值排序、去重）。"""
+    uniq = []
+    for r in rows:
+        s = clean_val(r)
+        if s != "" and s not in uniq:
+            uniq.append(s)
+    return "/".join(sorted(uniq, key=_row_sort_key))
+
+
+def _dup_detail(title, items):
+    """重复类检查的统一详情格式。
+
+    items: [(行号, 对象描述), ...]
+    输出：
+        {title}（行号：33/45/78）：
+        33行 对象1；
+        45行 对象2；
+        78行 对象3
+    """
+    items = sorted(items, key=lambda x: _row_sort_key(x[0]))
+    rows_str = _fmt_rows_join([r for r, _ in items])
+    parts = []
+    for i, (r, text) in enumerate(items):
+        s = f"{clean_val(r)}行"
+        if clean_val(text):
+            s += f" {clean_val(text)}"
+        parts.append(s + ("；" if i < len(items) - 1 else ""))
+    return f"{title}（行号：{rows_str}）：\n" + "\n".join(parts)
+
+
+def _norm_dev_name(s):
+    """设备名归一：去掉全部空白并转大写，用于判断是否同名。"""
+    return re.sub(r"\s+", "", clean_val(s)).upper()
+
+
+def _report_dev_dups(rows, fname, sw_label, groups, title_prefix=""):
+    """报告同一交换机下重复的端口设备名。
+
+    groups: {归一设备名: [(行号, 端口, 原始设备名), ...]}
+    """
+    for key in sorted(groups):
+        uses = groups[key]
+        if len(uses) <= 1:
+            continue
+        uses = sorted(uses, key=lambda x: (_row_sort_key(x[0]), _row_sort_key(x[1])))
+        dev_name = clean_val(uses[0][2]) or key
+        items = [(r, f"端口{clean_val(p)}" if clean_val(p) != "" else "")
+                 for r, p, _d in uses]
+        detail = _dup_detail(
+            f"{title_prefix}{sw_label} 下端口设备名 {dev_name} 重复出现", items)
+        ports = [p for _r, p, _d in uses]
+        _sc_row(rows, fname, _fmt_rows_join([r for r, _, _ in uses]),
+                sw_label, _fmt_rows_join(ports), "端口设备名重复",
+                detail, SC_ERROR)
+
+
 def _check_ip_duplicates(rows, file, items):
     """items: [(sw, port, ip, dev, row)]
 
@@ -859,24 +1020,28 @@ def _check_flat(rows, path, data, kind_label):
 
     # 端口号重复：同一 SwitchID 下不能出现重复端口（不同 SwitchID 可出现相同端口号）
     for d in data["dups"]:
-        first_row = d.get("first_row", "")
-        first_sw = d.get("first_sw", d["sw"])
-        if str(first_row) <= str(d["row"]):
-            lines = [f"{first_row}行 {first_sw}",
-                     f"{d['row']}行 {d['sw']}（{d['dev']}）"]
-        else:
-            lines = [f"{d['row']}行 {d['sw']}（{d['dev']}）",
-                     f"{first_row}行 {first_sw}"]
-        detail = (f"SwitchID {d['sid']} 下端口 {d['port']} 重复出现：\n"
-                  f"{lines[0]}；\n{lines[1]}")
-        _sc_row(rows, fname, d["row"], d["sw"], d["port"], "端口号重复",
-                detail, SC_ERROR)
+        occ = d.get("items") or [{"row": d["row"], "sw": d["sw"], "dev": ""}]
+        items = [(o["row"], f"{o['sw']}（{o['dev']}）" if clean_val(o.get("dev")) else o["sw"])
+                 for o in occ]
+        detail = _dup_detail(
+            f"SwitchID {d['sid']} 下端口 {d['port']} 重复出现", items)
+        _sc_row(rows, fname, _fmt_rows_join([r for r, _ in items]),
+                d["sw"], d["port"], "端口号重复", detail, SC_ERROR)
 
     ip_items = []
+    sw_first_row = {}
+    dev_occ = {}
     for e in entries:
         sw = e["sw"]; port = e["port"]; dev = e["dev"]; row = e["row"]
         ip_raw = e.get("ip", "")
         ips = e.get("ips") or []
+        k = clean_val(sw).upper()
+        if k and k not in sw_first_row:
+            sw_first_row[k] = row
+        dkey = _norm_dev_name(dev)
+        if k and dkey:
+            rec = dev_occ.setdefault(k, {"name": clean_val(sw), "devs": {}})
+            rec["devs"].setdefault(dkey, []).append((row, port, clean_val(dev)))
         if not clean_val(sw):
             _sc_row(rows, fname, row, sw, port, "字段缺失", "交换机名为空", SC_ERROR)
         if port == "":
@@ -904,6 +1069,11 @@ def _check_flat(rows, path, data, kind_label):
         for x in ips:
             ip_items.append((sw, port, x, dev, row))
 
+    # 端口设备名重复：同一交换机下不能有同名端口设备
+    for sk in sorted(dev_occ):
+        rec = dev_occ[sk]
+        _report_dev_dups(rows, fname, rec["name"], rec["devs"])
+
     # 交换机级检查
     # 规则：不同的 SwitchID 不能使用相同的 SwitchName
     name_ids = {}
@@ -913,20 +1083,20 @@ def _check_flat(rows, path, data, kind_label):
         if not nm or sid == "":
             continue
         rec = name_ids.setdefault(nm.upper(), {"name": nm, "ids": {}})
-        rec["ids"].setdefault(sid, e.get("row", ""))
+        rec["ids"].setdefault(sid, []).append(e.get("row", ""))
     for key in sorted(name_ids):
         rec = name_ids[key]
         if len(rec["ids"]) > 1:
-            uses = sorted(rec["ids"].items(), key=lambda x: x[1])
-            parts = [f"{row}行 SwitchID={sid}" for sid, row in uses]
-            detail = (f"SwitchName {rec['name']} 对应不同 SwitchID：\n"
-                      + "\n".join(x + ("；" if i < len(parts) - 1 else "")
-                                  for i, x in enumerate(parts)))
-            _sc_row(rows, fname, uses[0][1], rec["name"], "",
-                    "交换机名重复", detail, SC_ERROR)
+            items = []
+            for sid, rws in rec["ids"].items():
+                items.append((min(rws, key=_row_sort_key), f"SwitchID={sid}"))
+            detail = _dup_detail(
+                f"SwitchName {rec['name']} 对应不同 SwitchID", items)
+            _sc_row(rows, fname, _fmt_rows_join([r for r, _ in items]),
+                    rec["name"], "", "交换机名重复", detail, SC_ERROR)
 
     seen_name = {}
-    seen_swip = {}
+    swip_occ = {}
     for key, sw in switches.items():
         if not sw["name"]:
             _sc_row(rows, fname, "", "", "", "字段缺失", "存在交换机名为空的记录", SC_ERROR)
@@ -940,22 +1110,27 @@ def _check_flat(rows, path, data, kind_label):
             _sc_row(rows, fname, "", sw["name"], "", "IP 格式错误",
                     f"交换机IP「{ip}」不是合法 IPv4", SC_ERROR)
         if ip and is_valid_ipv4(ip):
-            if ip in seen_swip:
-                _sc_row(rows, fname, "", sw["name"], "", "交换机IP重复",
-                        f"交换机IP {ip} 与 {seen_swip[ip]} 相同", SC_WARN)
-            else:
-                seen_swip[ip] = sw["name"]
+            swip_occ.setdefault(ip, []).append(
+                (sw_first_row.get(key, ""), sw["name"]))
         if not ip:
             _sc_row(rows, fname, "", sw["name"], "", "字段缺失", "交换机IP为空", SC_WARN)
+
+    for ip in sorted(swip_occ):
+        uses = swip_occ[ip]
+        if len(uses) > 1:
+            detail = _dup_detail(f"交换机IP {ip} 被多台交换机使用", uses)
+            _sc_row(rows, fname, _fmt_rows_join([r for r, _ in uses]),
+                    "、".join(n for _, n in uses), "", "交换机IP重复",
+                    detail, SC_WARN)
 
     _check_ip_duplicates(rows, fname, ip_items)
 
 
 def _check_ne(rows, path, data):
     fname = os.path.basename(path)
-    seen_no = {}
-    seen_name = {}
-    seen_ip = {}
+    no_occ = {}
+    name_occ = {}
+    ip_occ = {}
     for e in data["entries"]:
         no = e["no"]; name = e["hostname"]; ip = e["ip"]; row = e["row"]
         if not clean_val(name):
@@ -969,20 +1144,37 @@ def _check_ne(rows, path, data):
         if not pn or not str(pn).isdigit():
             _sc_row(rows, fname, row, name, "", "字段缺失",
                     f"PortNbr「{pn}」为空或非数字", SC_WARN)
-        if no in seen_no:
-            _sc_row(rows, fname, row, name, "", "编号重复", f"交换机编号 {no} 重复", SC_ERROR)
-        seen_no[no] = True
+        no_occ.setdefault(no, []).append((row, name))
         key = clean_val(name).upper()
-        if key in seen_name:
-            _sc_row(rows, fname, row, name, "", "交换机名重复",
-                    f"交换机名 {name} 重复出现", SC_ERROR)
-        seen_name[key] = True
+        if key:
+            name_occ.setdefault(key, []).append((row, name, no))
         if ip and is_valid_ipv4(ip):
-            if ip in seen_ip:
-                _sc_row(rows, fname, row, name, "", "交换机IP重复",
-                        f"交换机IP {ip} 与 {seen_ip[ip]} 相同", SC_WARN)
-            else:
-                seen_ip[ip] = name
+            ip_occ.setdefault(ip, []).append((row, name))
+
+    for no in sorted(no_occ, key=_row_sort_key):
+        uses = no_occ[no]
+        if len(uses) > 1:
+            items = [(r, f"SwitchName={n}") for r, n in uses]
+            detail = _dup_detail(f"交换机编号 {no} 重复出现", items)
+            _sc_row(rows, fname, _fmt_rows_join([r for r, _ in items]),
+                    uses[0][1], "", "编号重复", detail, SC_ERROR)
+
+    for key in sorted(name_occ):
+        uses = name_occ[key]
+        if len(uses) > 1:
+            items = [(r, f"NO={no}") for r, _n, no in uses]
+            detail = _dup_detail(
+                f"交换机名 {uses[0][1]} 重复出现", items)
+            _sc_row(rows, fname, _fmt_rows_join([r for r, _ in items]),
+                    uses[0][1], "", "交换机名重复", detail, SC_ERROR)
+
+    for ip in sorted(ip_occ):
+        uses = ip_occ[ip]
+        if len(uses) > 1:
+            detail = _dup_detail(f"交换机IP {ip} 被多台交换机使用", uses)
+            _sc_row(rows, fname, _fmt_rows_join([r for r, _ in uses]),
+                    "、".join(dict.fromkeys(n for _, n in uses)), "",
+                    "交换机IP重复", detail, SC_WARN)
 
 
 def _check_rel(rows, path, rel, ne_map):
@@ -996,13 +1188,14 @@ def _check_rel(rows, path, rel, ne_map):
         except Exception:
             pn = 0
 
-        seen = {}
+        port_occ = {}
+        dev_occ = {}
         for e in sec["entries"]:
             p = e["port"]; row = e["row"]
-            if p in seen:
-                _sc_row(rows, fname, row, sw_name, p, "端口号重复",
-                        f"交换机 {sw_name} 下端口 {p} 重复出现", SC_ERROR)
-            seen[p] = True
+            port_occ.setdefault(p, []).append((row, clean_val(e["dev"])))
+            dkey = _norm_dev_name(e["dev"])
+            if dkey:
+                dev_occ.setdefault(dkey, []).append((row, p, clean_val(e["dev"])))
             if not clean_val(e["dev"]):
                 _sc_row(rows, fname, row, sw_name, p, "字段缺失", "设备名为空", SC_WARN)
             if p < 1:
@@ -1010,6 +1203,17 @@ def _check_rel(rows, path, rel, ne_map):
             elif pn and p > pn:
                 _sc_row(rows, fname, row, sw_name, p, "端口号越界",
                         f"端口号 {p} 超出交换机端口数 {pn}", SC_ERROR)
+
+        for p, uses in port_occ.items():
+            if len(uses) > 1:
+                items = [(r, d if d else "(设备名为空)") for r, d in uses]
+                detail = _dup_detail(
+                    f"交换机 {sw_name} 下端口 {p} 重复出现", items)
+                _sc_row(rows, fname, _fmt_rows_join([r for r, _ in items]),
+                        sw_name, p, "端口号重复", detail, SC_ERROR)
+
+        # 端口设备名重复：同一交换机下不能有同名端口设备
+        _report_dev_dups(rows, fname, sw_name, dev_occ)
 
         if sec["count"] is not None and sec["count"] != len(sec["entries"]):
             _sc_row(rows, fname, sec["row"], sw_name, "", "数量声明不符",
@@ -1160,8 +1364,9 @@ def _check_ip_plan(rows, path):
 
                 last_port = None
                 last_dev = ""
-                port_rows = {}
+                port_occ = {}         # 端口号 -> [(行号, 设备名), ...]
                 ip_devs = {}          # ip -> {设备名: 行号}
+                dev_occ = {}          # 归一设备名 -> [(行号, 端口, 原始设备名)]
                 for rj in range(hdr + 1, end):
                     r = data[rj]
                     pv = r[pcol] if pcol < len(r) else ""
@@ -1190,14 +1395,28 @@ def _check_ip_plan(rows, path):
                         continue
                     pid = int(m.group(1))
                     last_port = pid
-                    if pid in port_rows:
-                        _sc_row(rows, fname, rj + 1, sw, pid, "端口号重复",
-                                f"{sheet}：交换机 {sw} 下端口 {pid} 重复出现"
-                                f"（上一次在第 {port_rows[pid]} 行）", SC_ERROR)
-                    else:
-                        port_rows[pid] = rj + 1
+                    dev_here = ""
+                    if ecol is not None and ecol < len(r):
+                        dev_here = clean_val(r[ecol])
+                    port_occ.setdefault(pid, []).append(
+                        (rj + 1, dev_here or clean_val(last_dev)))
+                    dev_show = dev_here or clean_val(last_dev)
+                    dkey = _norm_dev_name(dev_show)
+                    if dkey:
+                        dev_occ.setdefault(dkey, []).append((rj + 1, pid, dev_show))
                     for ip in ips:
                         ip_devs.setdefault(ip, {}).setdefault(last_dev, rj + 1)
+
+                for pid, uses in port_occ.items():
+                    if len(uses) > 1:
+                        items = [(rn, d if d else "(设备名为空)") for rn, d in uses]
+                        detail = _dup_detail(
+                            f"{sheet}：交换机 {sw} 下端口 {pid} 重复出现", items)
+                        _sc_row(rows, fname, _fmt_rows_join([r for r, _ in items]),
+                                sw, pid, "端口号重复", detail, SC_ERROR)
+
+                # 端口设备名重复：同一交换机下不能有同名端口设备
+                _report_dev_dups(rows, fname, sw, dev_occ, title_prefix=f"{sheet}：")
 
                 # 同一交换机内一个 IP 被多个「不同设备名」使用才算冲突；
                 # 主/备双机、同设备双上行口共用同一 IP 是正常的，不报
@@ -1230,19 +1449,42 @@ def _check_ip_plan(rows, path):
 
 def _check_topo(rows, path, entries):
     fname = os.path.basename(path)
-    seen = {}
+    port_occ = {}
+    dev_occ = {}
     for e in entries:
         key = (clean_val(e["sw"]).upper(), e["port"])
-        if key in seen:
-            _sc_row(rows, fname, e["row"], e["sw"], e["port"], "端口号重复",
-                    f"{e['sheet']}：交换机 {e['sw']} 下端口 {e['port']} 重复出现", SC_ERROR)
-        seen[key] = True
+        port_occ.setdefault(key, []).append(e)
+        sw_key = clean_val(e["sw"]).upper()
+        dkey = _norm_dev_name(e["dev"])
+        if sw_key and dkey:
+            rec = dev_occ.setdefault(
+                (e["sheet"], sw_key),
+                {"sheet": e["sheet"], "sw": clean_val(e["sw"]), "devs": {}})
+            rec["devs"].setdefault(dkey, []).append(
+                (e["row"], e["port"], clean_val(e["dev"])))
         if not clean_val(e["dev"]):
             _sc_row(rows, fname, e["row"], e["sw"], e["port"], "字段缺失",
                     f"{e['sheet']}：设备名为空", SC_WARN)
         if e["ip"] and not is_valid_ipv4(e["ip"]):
             _sc_row(rows, fname, e["row"], e["sw"], e["port"], "IP 格式错误",
                     f"{e['sheet']}：端口IP「{e['ip']}」不是合法 IPv4", SC_ERROR)
+
+    for key, uses in port_occ.items():
+        if len(uses) > 1:
+            items = [(e["row"], clean_val(e["dev"]) or "(设备名为空)")
+                     for e in uses]
+            detail = _dup_detail(
+                f"{uses[0]['sheet']}：交换机 {uses[0]['sw']} 下端口 "
+                f"{uses[0]['port']} 重复出现", items)
+            _sc_row(rows, fname, _fmt_rows_join([r for r, _ in items]),
+                    uses[0]["sw"], uses[0]["port"], "端口号重复",
+                    detail, SC_ERROR)
+
+    # 端口设备名重复：同一交换机下不能有同名端口设备
+    for key in sorted(dev_occ):
+        rec = dev_occ[key]
+        _report_dev_dups(rows, fname, rec["sw"], rec["devs"],
+                         title_prefix=f"{rec['sheet']}：")
 
 
 # ============================================================
@@ -1316,15 +1558,18 @@ def format_ini_to_table(path):
         return {"headers": headers, "rows": rows, "kind": "NMS"}
 
     if kind == "REL":
-        rel = parse_relation_ini(path)
-        headers = ["编号", "站点", "端口", "设备名"]
+        # 与 SwitchAndPortRelationConfigData.xlsx 形式一致：按 ini 原文件逐行转成两列，
+        # 第一列=编号/数量/端口，第二列=//站点/设备名，空行也保留，不加表头
+        lines = read_text_lines(path)
         rows = []
-        for no in rel["order"]:
-            sec = rel["sections"][no]
-            for e in sec["entries"]:
-                rows.append([str(sec["no"]), sec["station"],
-                             str(e["port"]), clean_val(e["dev"])])
-        return {"headers": headers, "rows": rows, "kind": "REL"}
+        for line in lines:
+            if not line.strip():
+                rows.append(["", ""])
+                continue
+            f = split_fields(line)
+            rows.append(_fmt_pad_row(f, 2))
+        return {"headers": ["编号/端口", "站点/设备名"], "rows": rows,
+                "kind": "REL", "no_header": True}
 
     raise ValueError(
         f"{src}：该文件不支持格式化（仅支持 NEConfigData.ini、"
@@ -1871,6 +2116,7 @@ class NMSCompareApp:
         self.fmt_headers = []
         self.fmt_rows = []
         self.fmt_title = ""
+        self.fmt_no_header = False
         self._fmt_opts = []
         self._show_fmt_placeholder("尚无数据：请先在左侧选择文件，再点击「格式化当前文件」")
 
@@ -2604,16 +2850,45 @@ class NMSCompareApp:
         rel = parse_relation_ini(rel_path)
         self._log(f"  解析到 {len(rel['order'])} 个交换机分段")
 
-        ipmap = {}
+        ip_records = []
         if ip_path and os.path.exists(ip_path):
             self._log(f"读取 IP 地址规划表：{ip_path}")
-            ipmap = parse_ip_plan_xlsx(ip_path)
-            self._log(f"  解析到 {len(ipmap)} 条 端口→IP 记录")
+            ip_records = parse_ip_plan_records(ip_path)
+            self._log(f"  解析到 {len(ip_records)} 条 IP 规划记录")
         else:
             self._log("  ⚠ 未选择 IP 地址规划表，DCS 1 的端口 IP 将为空（IP 不参与比对）")
 
+        # 交换机名解析：精确匹配优先；找不到时忽略站码中多余的 Z（SW-BSZ-RED → SW-BS-RED）
+        ne_keys = {clean_val(e["hostname"]).upper() for e in ne["entries"]
+                   if clean_val(e["hostname"])}
+        canon_map = {}
+        for k in ne_keys:
+            canon_map.setdefault(canon_switch_name(k), k)
+
+        def _resolve_sw(pname):
+            pk = clean_val(pname).upper()
+            if pk in ne_keys:
+                return pk
+            return canon_map.get(canon_switch_name(pk))
+
+        plan_by_key = {}
+        unresolved_plan = set()
+        for rec in ip_records:
+            rk = _resolve_sw(rec["sw"])
+            if not rk:
+                unresolved_plan.add(rec["sw"])
+                continue
+            plan_by_key.setdefault(rk, []).append(rec)
+        if unresolved_plan:
+            names = sorted(unresolved_plan)
+            self._log(f"  ⚠ IP 规划表中有 {len(names)} 台交换机在配置文件中找不到：{names[:10]}")
+
         switches = {}
         miss_ip = 0
+        cnt_port = 0
+        cnt_equip = 0
+        cnt_unmatched = 0
+        with_ip = 0
         for e in ne["entries"]:
             name = e["hostname"]
             key = clean_val(name).upper()
@@ -2629,10 +2904,38 @@ class NMSCompareApp:
 
             sec = rel["sections"].get(e["no"])
             if sec:
+                # 先按端口号匹配；端口号对不上（G3/1-1/2-3（光）等槽位端口）时
+                # 再按规划表 Equipment 名与端口关系里的设备名匹配
+                port_ips = {}
+                for rec in plan_by_key.get(key, []):
+                    if not rec["ips"]:
+                        continue
+                    pid = None
+                    if rec["port"] is not None and rec["port"] in sec["ports"]:
+                        pid = rec["port"]
+                        cnt_port += 1
+                    else:
+                        pid = match_equip_to_port(rec["equip"], sec["ports"])
+                        if pid is not None:
+                            if pid in port_ips:
+                                # 该端口已被其他规划记录占用，避免两台不同设备挤到同一端口
+                                cnt_unmatched += 1
+                                continue
+                            cnt_equip += 1
+                    if pid is None:
+                        cnt_unmatched += 1
+                        continue
+                    lst = port_ips.setdefault(pid, [])
+                    for ip in rec["ips"]:
+                        if ip not in lst:
+                            lst.append(ip)
+
                 for pid, dev in sec["ports"].items():
-                    ips = ipmap.get((key, pid), [])
+                    ips = port_ips.get(pid, [])
                     if not ips:
                         miss_ip += 1
+                    else:
+                        with_ip += 1
                     sw["ports"][pid] = {
                         "dev": dev,
                         "ip": ips[0] if ips else "",
@@ -2646,6 +2949,9 @@ class NMSCompareApp:
             self._log(f"  ⚠ 端口关系文件里有 {len(extra)} 个编号在配置文件中不存在：{extra[:10]}")
 
         self.file_switches = switches
+        if ip_records:
+            self._log(f"  IP 匹配：按端口号 {cnt_port} 条，按设备名 {cnt_equip} 条，"
+                      f"未匹配 {cnt_unmatched} 条；共 {with_ip} 个端口带 IP")
         if miss_ip:
             self._log(f"  ⚠ 有 {miss_ip} 个端口在 IP 规划表中没有对应 IP")
 
@@ -2891,7 +3197,9 @@ class NMSCompareApp:
             if ep["dev"] != jp["dev"]:
                 results.append({
                     "station": station_name, "switch": sw, "port": port,
-                    "type": "设备名", "excel": ep["dev"], "json": jp["dev"],
+                    "type": "设备名",
+                    "excel": fmt_dev_ip(ep["dev"], ep["ip"]),
+                    "json": fmt_dev_ip(jp["dev"], jp["ip"]),
                     "status": ST_MISMATCH,
                 })
                 diff_count += 1
@@ -2910,7 +3218,9 @@ class NMSCompareApp:
                 results.append({
                     "station": station_name, "switch": sw, "port": port,
                     "type": f"IP格式({'+'.join(bad_sides)})",
-                    "excel": e_ip, "json": j_ip, "status": ST_INVALID_IP,
+                    "excel": fmt_dev_ip(ep["dev"], e_ip),
+                    "json": fmt_dev_ip(jp["dev"], j_ip),
+                    "status": ST_INVALID_IP,
                 })
                 diff_count += 1
                 bad_ip_count += 1
@@ -2919,7 +3229,9 @@ class NMSCompareApp:
                   and e_ip != "0.0.0.0" and j_ip != "0.0.0.0"):
                 results.append({
                     "station": station_name, "switch": sw, "port": port,
-                    "type": "IP", "excel": e_ip, "json": j_ip,
+                    "type": "IP",
+                    "excel": fmt_dev_ip(ep["dev"], e_ip),
+                    "json": fmt_dev_ip(jp["dev"], j_ip),
                     "status": ST_MISMATCH,
                 })
                 diff_count += 1
@@ -3155,11 +3467,21 @@ class NMSCompareApp:
                     fp = fs["ports"].get(p)
                     jp = js["ports"].get(p)
 
+                    # 文件侧 IP 统一取 ips 全部（多个用 | 连接），用于展示与比对
+                    f_ips = []
+                    f_dev = ""
+                    if fp:
+                        f_ips = fp.get("ips") or ([fp["ip"]] if fp["ip"] else [])
+                        f_dev = fp.get("dev", "")
+                    f_ip = "|".join(f_ips)
+                    j_dev = jp.get("dev", "") if jp else ""
+                    j_ip = jp.get("ip", "") if jp else ""
+
                     if fp and not jp:
                         self.results.append({
                             "station": station, "switch": fs["name"], "port": p,
                             "type": "端口/设备",
-                            "excel": fmt_dev_ip(fp['dev'], fp['ip']),
+                            "excel": fmt_dev_ip(f_dev, f_ip),
                             "json": "缺失", "status": ST_MISSING_JSON,
                         })
                         diff += 1
@@ -3169,7 +3491,7 @@ class NMSCompareApp:
                         self.results.append({
                             "station": station, "switch": fs["name"], "port": p,
                             "type": "端口/设备", "excel": "缺失",
-                            "json": fmt_dev_ip(jp['dev'], jp['ip']),
+                            "json": fmt_dev_ip(j_dev, j_ip),
                             "status": ST_MISSING_EXCEL,
                         })
                         diff += 1
@@ -3177,18 +3499,17 @@ class NMSCompareApp:
 
                     port_ok = True
 
-                    if clean_val(fp["dev"]) != clean_val(jp["dev"]):
+                    if clean_val(f_dev) != clean_val(j_dev):
                         self.results.append({
                             "station": station, "switch": fs["name"], "port": p,
-                            "type": "设备名", "excel": fp["dev"], "json": jp["dev"],
+                            "type": "设备名",
+                            "excel": fmt_dev_ip(f_dev, f_ip),
+                            "json": fmt_dev_ip(j_dev, j_ip),
                             "status": ST_MISMATCH,
                         })
                         diff += 1
                         port_ok = False
 
-                    f_ips = fp.get("ips") or ([fp["ip"]] if fp["ip"] else [])
-                    f_ip = "|".join(f_ips)
-                    j_ip = jp["ip"]
                     f_bad = bool(f_ip) and not all(is_valid_ipv4(x) for x in f_ips)
                     j_bad = bool(j_ip) and not is_valid_ipv4(j_ip)
 
@@ -3201,14 +3522,18 @@ class NMSCompareApp:
                         self.results.append({
                             "station": station, "switch": fs["name"], "port": p,
                             "type": f"IP格式({'+'.join(bad_sides)})",
-                            "excel": f_ip, "json": j_ip, "status": ST_INVALID_IP,
+                            "excel": fmt_dev_ip(f_dev, f_ip),
+                            "json": fmt_dev_ip(j_dev, j_ip),
+                            "status": ST_INVALID_IP,
                         })
                         diff += 1
                         port_ok = False
                     elif f_ips and j_ip and j_ip not in f_ips and j_ip != "0.0.0.0":
                         self.results.append({
                             "station": station, "switch": fs["name"], "port": p,
-                            "type": "IP", "excel": f_ip, "json": j_ip,
+                            "type": "IP",
+                            "excel": fmt_dev_ip(f_dev, f_ip),
+                            "json": fmt_dev_ip(j_dev, j_ip),
                             "status": ST_MISMATCH,
                         })
                         diff += 1
@@ -3438,6 +3763,7 @@ class NMSCompareApp:
         self.fmt_headers = []
         self.fmt_rows = []
         self.fmt_title = ""
+        self.fmt_no_header = False
         self._show_fmt_placeholder("尚无数据：请先在左侧选择文件，再点击「格式化当前文件」")
         self.fmt_summary_var.set("数据文件格式化：尚未生成")
 
@@ -3491,6 +3817,7 @@ class NMSCompareApp:
         self.fmt_title = label
         self.fmt_headers = tbl["headers"]
         self.fmt_rows = tbl["rows"]
+        self.fmt_no_header = bool(tbl.get("no_header"))
         self._render_fmt_table()
         summary = (f"数据文件格式化：{label}  共 {len(self.fmt_rows)} 行 × "
                    f"{len(self.fmt_headers)} 列")
@@ -3518,7 +3845,8 @@ class NMSCompareApp:
             return
 
         cols = [f"c{i}" for i in range(len(headers))]
-        tree = ttk.Treeview(self.fmt_table_frame, columns=cols, show="headings")
+        show = "" if getattr(self, "fmt_no_header", False) else "headings"
+        tree = ttk.Treeview(self.fmt_table_frame, columns=cols, show=show)
         for i, (c, h) in enumerate(zip(cols, headers)):
             longest = len(str(h))
             for r in rows[:2000]:
@@ -3563,27 +3891,45 @@ class NMSCompareApp:
         try:
             headers = self.fmt_headers
             rows = self.fmt_rows
+            no_header = getattr(self, "fmt_no_header", False)
             wb = Workbook()
             ws = wb.active
             ws.title = "格式化数据"
-            ws.append(headers)
+            # 端口关系文件以 ini 为准，不写表头，第一行就是数据；
+            # 数字写成数值、空单元格留空，与 SwitchAndPortRelationConfigData.xlsx 形式一致
+            if not no_header:
+                ws.append(headers)
             for r in rows:
-                ws.append([r[i] if i < len(r) else "" for i in range(len(headers))])
-            for ci, h in enumerate(headers, 1):
-                longest = len(str(h))
+                vals = []
+                for i in range(len(headers)):
+                    v = r[i] if i < len(r) else ""
+                    if no_header:
+                        s = clean_val(v)
+                        if s == "":
+                            vals.append(None)
+                        elif s.lstrip("-").isdigit():
+                            vals.append(int(s))
+                        else:
+                            vals.append(s)
+                    else:
+                        vals.append(v)
+                ws.append(vals)
+            for ci in range(1, len(headers) + 1):
+                longest = 0 if no_header else len(str(headers[ci - 1]))
                 for r in rows:
                     if ci - 1 < len(r):
                         longest = max(longest, len(str(r[ci - 1])))
                 ws.column_dimensions[get_column_letter(ci)].width = min(50, max(10, longest * 2 + 2))
-            bold = Font(bold=True)
             align = Alignment(vertical="center")
             for row in ws.iter_rows(min_row=1, max_row=ws.max_row,
                                     max_col=len(headers)):
                 for cell in row:
                     cell.alignment = align
-            for cell in ws[1]:
-                cell.font = bold
-            ws.freeze_panes = "A2"
+            if not no_header:
+                bold = Font(bold=True)
+                for cell in ws[1]:
+                    cell.font = bold
+                ws.freeze_panes = "A2"
             wb.save(p)
             wb.close()
             self._log(f"格式化表格已导出（{len(rows)} 行）：{p}")
@@ -3697,6 +4043,15 @@ def main():
             f"  2) 杀软拦截了临时解包目录"
         )
         return
+
+    # 窗口左上角图标（打包后从 _MEIPASS 取，源码运行时从脚本同目录取）
+    try:
+        _ico_dir = getattr(sys, "_MEIPASS", APP_DIR)
+        _ico = os.path.join(_ico_dir, "Cjdowner-Cryptocurrency-Verify.ico")
+        if os.path.exists(_ico):
+            root.iconbitmap(_ico)
+    except Exception:
+        pass
 
     def _tk_exc_hook(exc_type, exc_val, exc_tb):
         try:

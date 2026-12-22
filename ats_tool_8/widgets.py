@@ -246,7 +246,7 @@ class CheckboxTreeview(ttk.Treeview):
 
         eb_root = self.insert('', 'end', text="紧急停车按钮设备", open=False)
         for eb in sorted(em_brake_devices, key=lambda x: x['eb_id']):
-            dev_text = f"ID：{eb['eb_id']} （所属站台：{eb['station']}）"
+            dev_text = f"ID：{eb['eb_id']} （所属车站：{eb['station']}）"
             self.insert(eb_root, 'end', text=dev_text)
 
     def load_psd_devices(self, psd_devices):

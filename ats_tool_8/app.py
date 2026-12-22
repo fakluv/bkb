@@ -14,7 +14,8 @@ from common import float_to_hex, data_format, fix_str, str_reverse, int_to_hex, 
 from data_reader import (
     read_ats_device_table, read_platform_table, read_generic_device_table,
     read_excel_data_perf, read_signal_table, read_logic_section_table,
-    read_switch_table, filter_test_track, read_psd_table, read_emergency_brake_table
+    read_switch_table, filter_test_track, read_psd_table, read_emergency_brake_table,
+    read_interlock_table, read_site_table, list_sheet_names
 )
 from packet_builder import (
     get_next_sequence, build_alarm_packet,
@@ -24,6 +25,8 @@ from packet_builder import (
     build_perf_base_packet, build_perf_base_packets, compute_signal_status_byte,
     compute_section_status_bytes, compute_switch_status_byte,
     build_station_status_packet_full, build_station_base_packet,
+    build_station_interlock_groups, build_station_train_tracking_data,
+    STATION_DEFAULT_TRAIN_NO, STATION_DEFAULT_LOGIC_SECTION, STATION_DEFAULT_ACTIVE_END,
     build_track_base_packet, build_psd_status_packet_full, build_psd_base_packet
 )
 from widgets import CheckboxTreeview
@@ -59,6 +62,8 @@ class IntegratedApp:
         self.switch_devices = []
         self.psd_devices = []
         self.em_brake_devices = []
+        self.interlock_devices = []
+        self.station_to_central = {}
 
         self.log_text = None
         self.right_pane = None
@@ -530,6 +535,32 @@ class IntegratedApp:
         ttk.Radiobutton(eb_frame, text="按钮被按下 (0x55)", variable=self.eb_status_var, value="0x55").pack(anchor='w')
         ttk.Radiobutton(eb_frame, text="按钮处于释放状态 (0xAA)", variable=self.eb_status_var, value="0xAA").pack(anchor='w')
 
+        train_frame = ttk.LabelFrame(status_container, text="车次追踪数据设置", padding=5)
+        train_frame.pack(side=tk.LEFT, fill=tk.BOTH, padx=2)
+
+        self.train_no_var = tk.StringVar(value=f"0x{STATION_DEFAULT_TRAIN_NO:04X}")
+        self.train_section_var = tk.StringVar(value=f"0x{STATION_DEFAULT_LOGIC_SECTION:04X}")
+        self.active_end_var = tk.StringVar(value=f"0x{STATION_DEFAULT_ACTIVE_END:02X}")
+
+        row = 0
+        ttk.Label(train_frame, text="车次号 (0~65535):").grid(row=row, column=0, sticky='w', padx=5, pady=2)
+        ttk.Entry(train_frame, textvariable=self.train_no_var, width=8).grid(row=row, column=1, sticky='w', padx=2)
+        row += 1
+        ttk.Label(train_frame, text="逻辑区段 (0~65535):").grid(row=row, column=0, sticky='w', padx=5, pady=2)
+        ttk.Entry(train_frame, textvariable=self.train_section_var, width=8).grid(row=row, column=1, sticky='w', padx=2)
+        row += 1
+        ttk.Label(train_frame, text="激活端:").grid(row=row, column=0, sticky='w', padx=5, pady=2)
+        f = ttk.Frame(train_frame); f.grid(row=row, column=1, sticky='w', padx=2)
+        ttk.Radiobutton(f, text="上行 (0x55)", variable=self.active_end_var, value="0x55").pack(side=tk.LEFT)
+        ttk.Radiobutton(f, text="下行 (0xAA)", variable=self.active_end_var, value="0xAA").pack(side=tk.LEFT)
+        ttk.Radiobutton(f, text="未知 (0x00)", variable=self.active_end_var, value="0x00").pack(side=tk.LEFT)
+        ttk.Radiobutton(f, text="双向 (0x5A)", variable=self.active_end_var, value="0x5A").pack(side=tk.LEFT)
+        row += 1
+        ttk.Label(train_frame,
+                  text=f"支持十进制或 0x 十六进制；留空使用默认值（车次号=0x{STATION_DEFAULT_TRAIN_NO:04X}，"
+                       f"逻辑区段=0x{STATION_DEFAULT_LOGIC_SECTION:04X}）",
+                  foreground="#666666").grid(row=row, column=0, columnspan=2, sticky='w', padx=5, pady=(4, 0))
+
     # ---------- 早晚点模式面板 ----------
     def init_track_panel(self):
         param_frame = ttk.LabelFrame(self.track_op_frame, text="参数设置", padding=5)
@@ -624,7 +655,8 @@ class IntegratedApp:
             self.section_speed_limit_var, self.section_block_var, self.section_arb_var, self.section_occupy_var,
             self.section_lock_var, self.section_valid_var, self.section_cut_var,
             self.switch_pos_var, self.switch_lock_var, self.switch_block_var, self.switch_guide_var,
-            self.regulation_var, self.psd_status_var, self.eb_status_var
+            self.regulation_var, self.psd_status_var, self.eb_status_var,
+            self.train_no_var, self.train_section_var, self.active_end_var
         ]
         for var in station_vars:
             var.trace('w', lambda *a: self.update_preview_if_needed())
@@ -663,19 +695,16 @@ class IntegratedApp:
             elif mode == "station":
                 data = self._collect_station_data()
                 if data is None:
-                    result = "请勾选至少一个设备"
+                    result = "请先加载 ATS-MSS 数据（需包含联锁ID表）"
                 else:
-                    (selected_signals, selected_sections, selected_switches, selected_psds, selected_em_brakes,
-                     signal_status, section_status, switch_status, regulation_status, psd_status, eb_status) = data
+                    (groups, signal_status, section_status, switch_status, regulation_status,
+                     psd_status, eb_status, unmatched, train_tracking_data) = data
                     version = self.global_version.get()
                     _, result = build_station_status_packet_full(
-                        selected_signals, signal_status,
-                        selected_sections, section_status,
-                        selected_switches, switch_status,
-                        regulation_status,
-                        selected_psds, psd_status,
-                        selected_em_brakes, eb_status,
-                        version=version
+                        groups, signal_status, section_status, switch_status,
+                        regulation_status, psd_status, eb_status,
+                        version=version, unmatched=unmatched,
+                        train_tracking_data=train_tracking_data
                     )
             elif mode == "track":
                 result = "早晚点模式报文动态生成，预览暂不支持。点击「开始发送」即开始循环发送。"
@@ -691,6 +720,8 @@ class IntegratedApp:
                         selected_psds, comm, fault, sw, iso, doors = data
                         _, result = build_psd_status_packet_full(
                             selected_psds, comm, fault, sw, iso, doors, version=version)
+        except ValueError as e:
+            result = f"参数有误: {e}"
         except Exception as e:
             result = f"预览生成错误: {e}"
         self.result_text.delete(1.0, tk.END)
@@ -760,6 +791,223 @@ class IntegratedApp:
             self.load_all_data()
             self.update_preview()
 
+    @staticmethod
+    def _is_excel(name):
+        low = name.lower()
+        return low.endswith('.xlsx') or low.endswith('.xls')
+
+    @staticmethod
+    def _is_backup_name(name):
+        low = name.lower()
+        if low.startswith('~$'):
+            return True
+        return any(tok in low for tok in ('bak', 'backup', '备份', '副本'))
+
+    @staticmethod
+    def _version_key(filename):
+        """从文件名提取版本号/日期，用于在多个候选中选最新（如 V4.0 > V2.0）。"""
+        base = os.path.splitext(os.path.basename(filename))[0]
+        vers = re.findall(r'[vV]\s*(\d+(?:\.\d+)*)', base)
+        dates = re.findall(r'(20\d{6})', base)
+        plain = re.findall(r'(?<![\d.])(\d+(?:\.\d+)+)(?![\d.])', base)
+
+        def _t(s):
+            return tuple(int(x) for x in s.split('.'))
+
+        v = _t(vers[-1]) if vers else (_t(plain[-1]) if plain else ())
+        d = int(dates[-1]) if dates else 0
+        return (v, d)
+
+    def _pick_file(self, folder, candidates, exact_names=()):
+        """优先精确基础文件名，否则排除备份后按版本/日期取最新。"""
+        if not candidates:
+            return None
+        exact_low = {e.lower() for e in exact_names}
+        for f in candidates:
+            if f.lower() in exact_low:
+                return os.path.join(folder, f)
+        filtered = [f for f in candidates if not self._is_backup_name(f)]
+        pool = filtered or candidates
+        pool = sorted(pool, key=lambda f: (self._version_key(f), -len(f)), reverse=True)
+        return os.path.join(folder, pool[0])
+
+    def _resolve_data_dirs(self, folder):
+        """兼容多种选择方式：
+        - 选线路根目录（其下有 导入模板）
+        - 选 导入模板 目录（其下有 ATS / 站点）
+        - 选 导入模板\\ATS 目录
+        - 选所有 Excel 平铺在同一目录的旧结构
+        返回 (ats_dir, site_dir)
+        """
+        folder = os.path.abspath(folder)
+
+        def _subdirs(d):
+            try:
+                return [x for x in os.listdir(d) if os.path.isdir(os.path.join(d, x))]
+            except OSError:
+                return []
+
+        root = folder
+        for sub in _subdirs(folder):
+            if sub == '导入模板':
+                root = os.path.join(folder, sub)
+                break
+
+        ats_dir = None
+        if os.path.basename(root).lower() == 'ats':
+            ats_dir = root
+        else:
+            subdirs = _subdirs(root)
+            # 1) 精确 ATS（大小写不敏感） 2) 名称以 ATS 开头 / 包含 ATS（如 ATS(卡斯柯)）
+            for sub in subdirs:
+                if sub.lower() == 'ats':
+                    ats_dir = os.path.join(root, sub)
+                    break
+            if ats_dir is None:
+                for sub in subdirs:
+                    sl = sub.lower()
+                    if sl.startswith('ats') or 'ats' in sl:
+                        if os.path.isdir(os.path.join(root, sub)):
+                            ats_dir = os.path.join(root, sub)
+                            break
+        if ats_dir is None:
+            try:
+                names = os.listdir(folder)
+            except OSError:
+                names = []
+            ats_dir = folder if any(self._is_excel(n) for n in names) else root
+
+        search_roots = []
+        for cand in (root, folder, os.path.dirname(ats_dir.rstrip('\\/'))):
+            if cand and cand not in search_roots:
+                search_roots.append(cand)
+        site_dir = None
+        for sr in search_roots:
+            for sub in _subdirs(sr):
+                if '站点' in sub or '车站信息' in sub:
+                    site_dir = os.path.join(sr, sub)
+                    break
+            if site_dir:
+                break
+        return ats_dir, site_dir
+
+    def _line_root(self, folder, ats_dir, root):
+        """推断线路根目录（兼容 线路\\导入模板\\ATS 与 线路\\ATS 两种结构）。"""
+        for cand in (folder, root, ats_dir):
+            if not cand:
+                continue
+            ap = os.path.abspath(cand).rstrip('\\/')
+            b = os.path.basename(ap)
+            if b.lower() == 'ats':
+                p = os.path.dirname(ap)
+                if os.path.basename(p) == '导入模板':
+                    return os.path.dirname(p)
+                return p
+            if b == '导入模板':
+                return os.path.dirname(ap)
+        return os.path.abspath(folder) if folder else os.path.abspath(root)
+
+    def _find_mss_file(self, ats_dir, ats_files):
+        """按内容（sheet 名）校验选择 ATS-MSS 数据文件，排除 设备/CI/交控/微联/点表。"""
+        cands = []
+        weilian_files = []
+        for f in ats_files:
+            low = f.lower()
+            if self._is_backup_name(f):
+                continue
+            if low.startswith('设备') or low.startswith('ci_zc_dsu') or '站点' in f:
+                continue
+            if any(tok in f for tok in ('交控', '微联', '点表')):
+                weilian_files.append(f)
+                continue
+            p = os.path.join(ats_dir, f)
+            try:
+                sheet_names = list_sheet_names(p)
+            except Exception as e:
+                self.log_status(f"跳过无法读取的 Excel 文件 {f}: {e}", "WARNING")
+                continue
+            joined = ' '.join(sheet_names)
+            strong = any(('信号机' in s) or ('联锁' in s) or ('轨道名称' in s) for s in sheet_names)
+            logic = any((s.startswith('逻辑区段') and ('公里标' not in s) and ('编号表' not in s) and ('前后' not in s))
+                        or s == '轨道名称' for s in sheet_names)
+            extra = any(('屏蔽门' in s) or ('紧急停车' in s) or ('站台' in s) for s in sheet_names)
+            if strong or (logic and extra):
+                cands.append(f)
+        if cands:
+            return self._pick_file(ats_dir, cands, exact_names=('ATS-MSS数据.xlsx', 'ATS-MSS数据.xls'))
+        # 内容未匹配到：判断是否为微联点表格式（暂不支持）
+        for f in ats_files:
+            if self._is_backup_name(f):
+                continue
+            if any(tok in f for tok in ('微联', '点表')) and f not in weilian_files:
+                weilian_files.append(f)
+        if weilian_files:
+            self.log_status("该线路为微联点表格式（微联ATS与MSS点表等），暂不支持自动解析，请使用标准 ATS-MSS 数据表", "WARNING")
+            return None
+        # 最后按文件名兜底
+        fallback = [f for f in ats_files if not self._is_backup_name(f)
+                    and ('mss' in f.lower() or '接口' in f or '码位' in f)
+                    and not f.lower().startswith('设备') and not f.lower().startswith('ci_zc_dsu')]
+        if fallback:
+            return self._pick_file(ats_dir, fallback,
+                                   exact_names=('ATS-MSS数据.xlsx', 'ATS-MSS数据.xls'))
+        return None
+
+    def _find_site_file(self, ats_dir, site_dir, root, folder=None):
+        """查找站点表：兼容 导入模板\\站点、站点目录、车站信息表目录、与 ATS 文件同目录、
+        以及线路根目录下 2 层以内的“站点”Excel；均排除备份文件。"""
+        line_root = self._line_root(folder or ats_dir, ats_dir, root)
+        dirs = []
+
+        def _add(d):
+            if d and os.path.isdir(d) and d not in dirs:
+                dirs.append(d)
+
+        for d in (site_dir, ats_dir, root, line_root):
+            _add(d)
+        try:
+            for sub in os.listdir(line_root):
+                p = os.path.join(line_root, sub)
+                if os.path.isdir(p) and ('站点' in sub or '车站信息' in sub):
+                    _add(p)
+        except OSError:
+            pass
+
+        def _find_in(d):
+            try:
+                files = [f for f in os.listdir(d)
+                         if self._is_excel(f) and not self._is_backup_name(f) and '站点' in f]
+            except OSError:
+                files = []
+            if files:
+                files.sort(key=lambda f: (len(f), f))
+                return os.path.join(d, files[0])
+            return None
+
+        for d in dirs:
+            found = _find_in(d)
+            if found:
+                return found
+
+        # 线路根目录浅层遍历（最多 2 层）
+        candidates = []
+        try:
+            for cur, subdirs, files in os.walk(line_root):
+                rel = os.path.relpath(cur, line_root)
+                depth = 0 if rel == '.' else rel.count(os.sep) + 1
+                if depth > 2:
+                    subdirs[:] = []
+                    continue
+                for f in files:
+                    if (self._is_excel(f) and not self._is_backup_name(f) and '站点' in f):
+                        candidates.append((depth, len(f), f, os.path.join(cur, f)))
+        except OSError:
+            pass
+        if candidates:
+            candidates.sort()
+            return candidates[0][3]
+        return None
+
     def load_all_data(self):
         folder = self.folder_path.get().strip()
         if not folder:
@@ -768,19 +1016,45 @@ class IntegratedApp:
             messagebox.showerror("错误", "文件夹不存在")
             return
 
+        ats_dir, site_dir = self._resolve_data_dirs(folder)
+        root = os.path.dirname(ats_dir.rstrip('\\/')) if os.path.basename(ats_dir.rstrip('\\/')).lower() == 'ats' else ats_dir
+        try:
+            ats_files = [f for f in os.listdir(ats_dir) if self._is_excel(f) and not f.startswith('~$')]
+        except OSError:
+            ats_files = []
+
         ats_file = None
         ci_file = None
-        mss_file = None
-        for f in os.listdir(folder):
-            lower_f = f.lower()
-            if lower_f.startswith("设备") and (lower_f.endswith(".xlsx") or lower_f.endswith(".xls")):
-                ats_file = os.path.join(folder, f)
-            elif lower_f.startswith("ci_zc_dsu") and (lower_f.endswith(".xlsx") or lower_f.endswith(".xls")):
-                ci_file = os.path.join(folder, f)
-            elif lower_f.startswith("ats-mss数据") and (lower_f.endswith(".xlsx") or lower_f.endswith(".xls")):
-                mss_file = os.path.join(folder, f)
+        dev_cands = [f for f in ats_files if f.startswith('设备')]
+        if dev_cands:
+            ats_file = self._pick_file(ats_dir, dev_cands, exact_names=('设备.xlsx', '设备.xls'))
+        ci_cands = [f for f in ats_files if f.lower().startswith('ci_zc_dsu')]
+        if ci_cands:
+            ci_file = self._pick_file(ats_dir, ci_cands, exact_names=('ci_zc_dsu.xlsx', 'ci_zc_dsu.xls'))
+        mss_file = self._find_mss_file(ats_dir, ats_files)
+        site_file = self._find_site_file(ats_dir, site_dir, root, folder)
 
+        self.log_status(
+            "数据文件 -> ATS目录: {} | 设备: {} | CI: {} | MSS: {} | 站点: {}".format(
+                ats_dir,
+                os.path.basename(ats_file) if ats_file else "未找到",
+                os.path.basename(ci_file) if ci_file else "未找到",
+                os.path.basename(mss_file) if mss_file else "未找到",
+                os.path.basename(site_file) if site_file else "未找到"
+            )
+        )
+
+        # 切换线路时先清空旧数据
         self.alarm_devices_data = {}
+        self.perf_devices = []
+        self.signal_devices = []
+        self.section_devices = []
+        self.switch_devices = []
+        self.psd_devices = []
+        self.em_brake_devices = []
+        self.interlock_devices = []
+        self.station_to_central = {}
+
         if ats_file:
             try:
                 devices = read_ats_device_table(ats_file)
@@ -792,46 +1066,68 @@ class IntegratedApp:
                 self.perf_devices.sort(key=lambda x: x['id'])
                 self.log_status(f"ATS设备表读取成功，设备数: {len(devices)}")
             except Exception as e:
-                messagebox.showerror("错误", f"读取设备文件失败: {e}")
+                self.log_status(f"读取设备文件失败({os.path.basename(ats_file)}): {e}", "WARNING")
+        else:
+            self.log_status("未找到设备表文件（设备*.xlsx/xls）", "WARNING")
 
         if ci_file:
-            try:
-                ci_dev = read_generic_device_table(ci_file, "CI", "索引编号", "名称", "集中区")
-                ci_dev = filter_test_track(ci_dev, "试车线")
-                self.alarm_devices_data["01"] = [{'inner_id': d['inner_id'], 'name': d['name'], 'site': d['site']} for d
-                                                 in ci_dev]
-                self.log_status(f"CI设备读取成功，数量: {len(ci_dev)}")
-
-                zc_dev = read_generic_device_table(ci_file, "ZC", "索引编号", "名称", "站名称")
-                zc_dev = filter_test_track(zc_dev, "试车线")
-                self.alarm_devices_data["02"] = [{'inner_id': d['inner_id'], 'name': d['name'], 'site': d['site']} for d
-                                                 in zc_dev]
-                self.log_status(f"ZC设备读取成功，数量: {len(zc_dev)}")
-
-                dsu_dev = read_generic_device_table(ci_file, "DSU", "索引编号", "名称", "设备位置")
-                dsu_dev = filter_test_track(dsu_dev, "试车线")
-                self.alarm_devices_data["03"] = [{'inner_id': d['inner_id'], 'name': d['name'], 'site': d['site']} for d
-                                                 in dsu_dev]
-                self.log_status(f"DSU设备读取成功，数量: {len(dsu_dev)}")
-            except Exception as e:
-                messagebox.showerror("错误", f"读取CI_ZC_DSU文件失败: {e}")
+            for code, kw, idx_c, name_c, site_c, label in (
+                ("01", "CI", "索引编号", "名称", "集中区", "CI"),
+                ("02", "ZC", "索引编号", "名称", "站名称", "ZC"),
+                ("03", "DSU", "索引编号", "名称", "设备位置", "DSU"),
+            ):
+                try:
+                    dev = read_generic_device_table(ci_file, kw, idx_c, name_c, site_c)
+                    dev = filter_test_track(dev, "试车线")
+                    self.alarm_devices_data[code] = [{'inner_id': d['inner_id'], 'name': d['name'], 'site': d['site']}
+                                                     for d in dev]
+                    self.log_status(f"{label}设备读取成功，数量: {len(dev)}")
+                except Exception as e:
+                    self.log_status(f"{label}设备读取失败: {e}", "WARNING")
         else:
             self.log_status("未找到 CI_ZC_DSU 文件（文件名需以 'ci_zc_dsu' 开头）", "WARNING")
 
         if mss_file:
-            try:
-                plat_dev = read_platform_table(mss_file)
-                self.alarm_devices_data["20"] = [{'inner_id': d['inner_id'], 'name': d['name'], 'site': d['site']} for d
-                                                 in plat_dev]
-                self.signal_devices = read_signal_table(mss_file)
-                self.section_devices = read_logic_section_table(mss_file)
-                self.switch_devices = read_switch_table(mss_file)
-                self.psd_devices = read_psd_table(mss_file)
-                self.em_brake_devices = read_emergency_brake_table(mss_file)
-                self.log_status(
-                    f"站台设备: {len(plat_dev)}，信号机: {len(self.signal_devices)}，区段: {len(self.section_devices)}，道岔: {len(self.switch_devices)}，屏蔽门: {len(self.psd_devices)}，紧急停车按钮: {len(self.em_brake_devices)}")
-            except Exception as e:
-                messagebox.showerror("错误", f"读取ATS-MSS数据文件失败: {e}")
+            self.log_status(f"正在读取 ATS-MSS 数据: {os.path.basename(mss_file)}")
+
+            def _safe(label, fn):
+                try:
+                    return fn(mss_file)
+                except Exception as e:
+                    self.log_status(f"读取{label}失败: {e}", "WARNING")
+                    return None
+
+            plat_dev = _safe("站台表", read_platform_table) or []
+            if plat_dev:
+                self.alarm_devices_data["20"] = [{'inner_id': d['inner_id'], 'name': d['name'], 'site': d['site']}
+                                                 for d in plat_dev]
+            self.signal_devices = _safe("信号机表", read_signal_table) or []
+            self.section_devices = _safe("逻辑区段表", read_logic_section_table) or []
+            self.switch_devices = _safe("道岔表", read_switch_table) or []
+            self.psd_devices = _safe("屏蔽门表", read_psd_table) or []
+            self.em_brake_devices = _safe("紧急停车按钮表", read_emergency_brake_table) or []
+            self.interlock_devices = _safe("联锁ID表", read_interlock_table) or []
+
+            if site_file:
+                try:
+                    site_data = read_site_table(site_file)
+                    self.station_to_central = site_data.get('station_to_central', {})
+                    self.log_status(
+                        f"联锁ID表: {len(self.interlock_devices)} 个联锁，站点表归属映射: "
+                        f"{len(self.station_to_central)} 条 ({os.path.basename(site_file)})")
+                except Exception as e:
+                    self.log_status(f"读取站点表失败({os.path.basename(site_file)}): {e}", "WARNING")
+            else:
+                self.log_status("未找到站点表（文件名含“站点”的 Excel），非集中站设备可能无法匹配联锁", "WARNING")
+
+            self.log_status(
+                f"站台设备: {len(plat_dev)}，信号机: {len(self.signal_devices)}，区段: {len(self.section_devices)}，"
+                f"道岔: {len(self.switch_devices)}，屏蔽门: {len(self.psd_devices)}，"
+                f"紧急停车按钮: {len(self.em_brake_devices)}，联锁: {len(self.interlock_devices)}")
+            if not self.interlock_devices:
+                self.log_status("未读取到联锁ID表数据，站场报文无法生成", "WARNING")
+        else:
+            self.log_status("未找到可用的 ATS-MSS 数据文件（可能为微联点表格式或缺少数据文件）", "WARNING")
 
         if self.mode.get() == "alarm":
             self.update_alarm_tree()
@@ -1153,19 +1449,42 @@ class IntegratedApp:
         self.tree.load_station_devices(self.signal_devices, self.section_devices,
                                        self.switch_devices, self.psd_devices, self.em_brake_devices)
 
-    def _collect_station_data(self):
-        selected_signals = self.get_selected_signals()
-        selected_sections = self.get_selected_sections()
-        selected_switches = self.get_selected_switches()
-        selected_psds = self.get_selected_psds()
-        selected_em_brakes = self.get_selected_em_brakes()
-
-        if not selected_signals and not selected_sections and not selected_switches and not selected_psds and not selected_em_brakes:
+    @staticmethod
+    def _parse_station_uint16(text, label):
+        """解析车次追踪数据中的 2 字节字段：留空返回 None（使用默认值），支持十进制或 0x 十六进制。"""
+        s = str(text or '').strip()
+        if not s:
             return None
+        try:
+            val = int(s, 16) if s.lower().startswith('0x') else int(s, 10)
+        except ValueError:
+            raise ValueError(f"{label}“{s}”不是有效数值（支持十进制或 0x 十六进制）")
+        if not 0 <= val <= 0xFFFF:
+            raise ValueError(f"{label}{s} 超出范围 0~65535")
+        return val
 
-        selected_signals.sort(key=lambda x: x['signal_id'])
-        selected_sections.sort(key=lambda x: x['section_id'])
-        selected_switches.sort(key=lambda x: x['switch_id'])
+    def _get_station_train_tracking(self):
+        """按界面输入生成车次追踪数据；车次号/逻辑区段留空沿用原默认值，激活端写入所选值。"""
+        train_no = self._parse_station_uint16(self.train_no_var.get(), "车次号")
+        logic_section = self._parse_station_uint16(self.train_section_var.get(), "逻辑区段")
+        active_end = int(self.active_end_var.get(), 16)
+        return build_station_train_tracking_data(train_no, logic_section, active_end)
+
+    def _collect_station_data(self):
+        """站场模式固定全量输出：按联锁ID表分联锁，每块带该联锁全部站场设备。"""
+        if not self.interlock_devices:
+            return None
+        groups, unmatched = build_station_interlock_groups(
+            self.interlock_devices,
+            self.signal_devices,
+            self.section_devices,
+            self.switch_devices,
+            self.psd_devices,
+            self.em_brake_devices,
+            site_map=self.station_to_central
+        )
+        if not groups:
+            return None
 
         signal_status = {
             '封锁状态': self.block_var.get(),
@@ -1192,9 +1511,10 @@ class IntegratedApp:
         regulation_status = int(self.regulation_var.get())
         psd_status = int(self.psd_status_var.get(), 16)
         eb_status = int(self.eb_status_var.get(), 16)
+        train_tracking_data = self._get_station_train_tracking()
 
-        return (selected_signals, selected_sections, selected_switches, selected_psds, selected_em_brakes,
-                signal_status, section_status, switch_status, regulation_status, psd_status, eb_status)
+        return (groups, signal_status, section_status, switch_status, regulation_status,
+                psd_status, eb_status, unmatched, train_tracking_data)
 
     def get_selected_signals(self):
         selected = []
@@ -1296,7 +1616,7 @@ class IntegratedApp:
                     text = self.tree.item(item, 'text')
                     if text.startswith('☑ ') or text.startswith('☐ '):
                         text = text[2:]
-                    match = re.search(r'ID：(\d+)\s*（所属站台：(.+)）', text)
+                    match = re.search(r'ID：(\d+)\s*（所属(?:站台|车站)：(.+)）', text)
                     if match:
                         dev_id = int(match.group(1))
                         station = match.group(2)
@@ -1545,21 +1865,21 @@ class IntegratedApp:
         self._start_sending(frames, "performance", version)
 
     def _start_station_send(self):
-        data = self._collect_station_data()
-        if data is None:
-            messagebox.showwarning("警告", "请勾选设备")
+        try:
+            data = self._collect_station_data()
+        except ValueError as e:
+            messagebox.showwarning("警告", f"车次追踪数据输入有误：{e}")
             return
-        (selected_signals, selected_sections, selected_switches, selected_psds, selected_em_brakes,
-         signal_status, section_status, switch_status, regulation_status, psd_status, eb_status) = data
+        if data is None:
+            messagebox.showwarning("警告", "请先加载 ATS-MSS 数据（需包含联锁ID表）")
+            return
+        (groups, signal_status, section_status, switch_status, regulation_status,
+         psd_status, eb_status, unmatched, train_tracking_data) = data
         version = self.global_version.get()
         base_packet, timestamp_pos = build_station_base_packet(
-            selected_signals, signal_status,
-            selected_sections, section_status,
-            selected_switches, switch_status,
-            regulation_status,
-            selected_psds, psd_status,
-            selected_em_brakes, eb_status,
-            version=version
+            groups, signal_status, section_status, switch_status,
+            regulation_status, psd_status, eb_status,
+            version=version, train_tracking_data=train_tracking_data
         )
         if base_packet is None:
             messagebox.showwarning("警告", "生成基础报文失败")

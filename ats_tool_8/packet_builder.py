@@ -1,6 +1,8 @@
 import struct
 import time
 import random
+import re
+import difflib
 from common import (fix_str, str_reverse, float_to_hex, calculate_crc, int_to_hex, deal_data,
                     ALARM_TYPE_MAP, alarm_status_description,
                     SIGNAL_LAMP_MAP, SECTION_OCCUPY_MAP, SECTION_LOCK_MAP,
@@ -606,74 +608,343 @@ def parse_train_tracking(data: bytes) -> list:
     lines.append(f"{' '.join(f'{b:02X}' for b in reserved)} #预留两个字节#")
     return lines
 
-def build_station_status_packet_full(selected_signals, signal_status, selected_sections, section_status,
-                                     selected_switches, switch_status, regulation_status=1,
-                                     selected_psds=None, psd_status=0x55,
-                                     selected_em_brakes=None, em_brake_status=0xAA,
-                                     version="11.0"):
-    if selected_psds is None:
-        selected_psds = []
-    if selected_em_brakes is None:
-        selected_em_brakes = []
+STATION_TRAIN_TRACKING_DATA = b'\x00\x01\x00\x01\x00\x0c\x00\x0c\x00\x0d\x02\x00\x05\x01\x00\x02\x01\x02\x00\x00\x03\x01\x00\x3f\x00\x01\x00\x00\x01\x02\x00\x00\x00\xfb\x02\x00\x01\x01\x55\x03\x02\x00\x00\x02\x00\x00\x00\x00\x00\x0e\x00\x00\x00\x00\x00\x00\x00\x0e\x00\x00\x35\x84\x00\x00\x00\x00\x6b\x00\x6b\x00\x30\x00\x00'
+
+# 车次追踪数据中可修改字段的偏移（车次号/逻辑区段占 2 字节大端；激活端占 1 字节）
+STATION_TRAIN_NO_OFFSET = 8      # 车次号
+STATION_LOGIC_SECTION_OFFSET = 22  # 逻辑区段
+STATION_ACTIVE_END_OFFSET = 37    # 激活端：0x55上行 0xAA下行 0x00未知 0x5A双向
+STATION_TRAIN_TRACKING_LEN = len(STATION_TRAIN_TRACKING_DATA)
+STATION_DEFAULT_TRAIN_NO = struct.unpack_from('>H', STATION_TRAIN_TRACKING_DATA, STATION_TRAIN_NO_OFFSET)[0]
+STATION_DEFAULT_LOGIC_SECTION = struct.unpack_from('>H', STATION_TRAIN_TRACKING_DATA, STATION_LOGIC_SECTION_OFFSET)[0]
+STATION_DEFAULT_ACTIVE_END = 0x55  # 界面默认选中“上行”
+
+
+def build_station_train_tracking_data(train_no=None, logic_section=None, active_end=None):
+    """基于默认站场车次追踪数据(73字节)生成自定义数据。
+
+    train_no: 车次号 0~65535，None 表示保持默认(0x000D)
+    logic_section: 逻辑区段 0~65535，None 表示保持默认(0x003F)
+    active_end: 激活端 1 字节（0x55上行/0xAA下行/0x00未知/0x5A双向），None 表示保持模板原值(0x01)
+    """
+    data = bytearray(STATION_TRAIN_TRACKING_DATA)
+    if train_no is not None:
+        struct.pack_into('>H', data, STATION_TRAIN_NO_OFFSET, int(train_no) & 0xFFFF)
+    if logic_section is not None:
+        struct.pack_into('>H', data, STATION_LOGIC_SECTION_OFFSET, int(logic_section) & 0xFFFF)
+    if active_end is not None:
+        data[STATION_ACTIVE_END_OFFSET] = int(active_end) & 0xFF
+    return bytes(data)
+
+
+def _norm_station_name(name):
+    """集中站/站名归一化：去空格、去 CI_ 前缀、去括号注释、去除“集中区/集中站”字样、
+    去掉“站台/屏蔽门/上行/下行/站”等后缀与“站”字、去掉末尾 _数字（如 龙泽西站_13）、
+    英文转小写，用于跨表匹配。"""
+    s = str(name or '').strip().replace(' ', '').replace('\u3000', '')
+    if s[:3].lower() == 'ci_':
+        s = s[3:]
+    s = re.sub(r'[（(][^）)]*[）)]', '', s)
+    s = s.replace('集中区', '').replace('集中站', '')
+    changed = True
+    while changed and s:
+        changed = False
+        for suffix in ('上行站台', '下行站台', '上行屏蔽门', '下行屏蔽门', '屏蔽门', '站台门',
+                       '站台', '上行', '下行', '站'):
+            if s.endswith(suffix) and len(s) > len(suffix):
+                s = s[:-len(suffix)]
+                changed = True
+                break
+    s = s.replace('站', '')
+    s = re.sub(r'_\d+$', '', s)
+    return s.lower()
+
+
+def build_station_interlock_groups(interlocks, signals, sections, switches,
+                                   psds=None, em_brakes=None, site_map=None):
+    """按“联锁ID表”把站场设备归到各自联锁下。
+
+    interlocks: [{'interlock_id': int, 'name': str}, ...]
+    signals/sections/switches/psds/em_brakes: 数据表中的全量站场设备
+    site_map: {自然站名称: 集中站名称}，来自站点表，用于非集中站(如丹城站)和站台名归属
+    返回 (groups, unmatched)
+    """
+    if psds is None:
+        psds = []
+    if em_brakes is None:
+        em_brakes = []
+    if site_map is None:
+        site_map = {}
+
+    groups = []
+    interlock_by_norm = {}
+    for il in sorted(interlocks or [], key=lambda x: x['interlock_id']):
+        group = {
+            'interlock_id': il['interlock_id'],
+            'name': il.get('name', ''),
+            'signals': [],
+            'sections': [],
+            'switches': [],
+            'psds': [],
+            'em_brakes': [],
+        }
+        groups.append(group)
+        norm = _norm_station_name(group['name'])
+        if norm:
+            interlock_by_norm[norm] = group
+
+    # 候选站名 -> 目标联锁：集中站名 + 自然站(经站点表映射到集中站)
+    candidates = dict(interlock_by_norm)
+    for natural_name, central_name in site_map.items():
+        nat_norm = _norm_station_name(natural_name)
+        if not nat_norm:
+            continue
+        cen_norm = _norm_station_name(central_name)
+        target = interlock_by_norm.get(cen_norm) or interlock_by_norm.get(nat_norm)
+        if target is not None:
+            # 精确站名保留；若与集中站归一化重名，则指向同一联锁
+            candidates.setdefault(nat_norm, target)
+    candidate_list = sorted(candidates.items(), key=lambda kv: len(kv[0]), reverse=True)
+
+    def resolve(station_text):
+        raw = str(station_text or '').strip().replace(' ', '').replace('\u3000', '')
+        if not raw:
+            return None
+        norm = _norm_station_name(raw)
+        if norm in interlock_by_norm:
+            return interlock_by_norm[norm]
+        if norm in candidates:
+            return candidates[norm]
+        # 站台/屏蔽门名称前缀匹配：如“丹城上行站台”“云龙火车站上行屏蔽门”
+        for cand, target in candidate_list:
+            if cand and (raw.startswith(cand) or norm.startswith(cand)):
+                return target
+        for cand, target in candidate_list:
+            if cand and (cand in raw or cand in norm):
+                return target
+        # 试车线虚拟站台/虚拟车站兜底：归到“试车线”联锁
+        if any(tok in norm for tok in ('虚拟台', '虚拟车', '试车')) or re.match(r'^tt\d+$', norm):
+            if '试车线' in interlock_by_norm:
+                return interlock_by_norm['试车线']
+            test_keys = [k for k in interlock_by_norm if '试车' in k]
+            if len(test_keys) == 1:
+                return interlock_by_norm[test_keys[0]]
+        # 通用后缀/包含兜底：如“车辆段” -> “浒墅关车辆段”、“停车场” -> “桑田岛停车场”
+        if norm:
+            fuzzy = [g for k, g in interlock_by_norm.items() if k and (norm in k or k in norm)]
+            if len(fuzzy) == 1:
+                return fuzzy[0]
+            if fuzzy:
+                best = max((k for k in interlock_by_norm if norm in k or k in norm), key=len)
+                return interlock_by_norm[best]
+        # 形近兜底（源数据错别字/多字少字，如“楞塘村站”vs“愣塘村站”、“兴筑路”vs“兴筑西路”）
+        if norm and len(norm) >= 2 and candidates:
+            cmap = dict(candidates)
+            close = difflib.get_close_matches(norm, [k for k in cmap if k], n=1, cutoff=0.85)
+            if close:
+                return cmap[close[0]]
+        return None
+
+    unmatched = {
+        'signals': [], 'sections': [], 'switches': [],
+        'psds': [], 'em_brakes': []
+    }
+
+    for sig in sorted(signals or [], key=lambda x: x.get('signal_id', 0)):
+        group = resolve(sig.get('station'))
+        if group is None:
+            unmatched['signals'].append(sig)
+        else:
+            group['signals'].append(sig)
+
+    for sec in sorted(sections or [], key=lambda x: x.get('section_id', 0)):
+        group = resolve(sec.get('station'))
+        if group is None:
+            unmatched['sections'].append(sec)
+        else:
+            group['sections'].append(sec)
+
+    for sw in sorted(switches or [], key=lambda x: x.get('switch_id', 0)):
+        group = resolve(sw.get('station'))
+        if group is None:
+            unmatched['switches'].append(sw)
+        else:
+            group['switches'].append(sw)
+
+    for psd in sorted(psds, key=lambda x: x.get('psd_id', 0)):
+        group = resolve(psd.get('station'))
+        if group is None:
+            group = resolve(psd.get('name'))
+        if group is None:
+            unmatched['psds'].append(psd)
+        else:
+            group['psds'].append(psd)
+
+    for eb in sorted(em_brakes, key=lambda x: x.get('eb_id', 0)):
+        group = resolve(eb.get('station'))
+        if group is None:
+            unmatched['em_brakes'].append(eb)
+        else:
+            group['em_brakes'].append(eb)
+
+    return groups, unmatched
+
+
+def _build_station_block_bytes(group, signal_status, section_status, switch_status,
+                               regulation_status, psd_status, em_brake_status):
+    """构建单个集中区(联锁)块：联锁ID(2B)+设备列表+块尾3个00 00。"""
+    block = bytearray()
+    block.extend(struct.pack('>H', group['interlock_id']))
+
+    signals = group.get('signals', [])
+    block.extend(struct.pack('>H', len(signals)))
+    signal_byte = compute_signal_status_byte(signal_status)
+    for sig in signals:
+        block.extend(struct.pack('>H', sig['signal_id']))
+        block.append(signal_byte)
+        block.extend(b'\x00\x00')
+        block.append(0x00)
+
+    sections = group.get('sections', [])
+    block.extend(struct.pack('>H', len(sections)))
+    section_byte1, section_byte4 = compute_section_status_bytes(section_status)
+    for sec in sections:
+        block.extend(struct.pack('>H', sec['section_id']))
+        block.append(section_byte1)
+        block.extend(b'\x00\x00')
+        block.append(section_byte4)
+
+    switches = group.get('switches', [])
+    block.extend(struct.pack('>H', len(switches)))
+    switch_byte = compute_switch_status_byte(switch_status)
+    for sw in switches:
+        block.extend(struct.pack('>I', sw['switch_id']))
+        block.append(switch_byte)
+
+    block.append(regulation_status & 0xFF)
+
+    psds = group.get('psds', [])
+    block.extend(struct.pack('>H', len(psds)))
+    for psd in psds:
+        block.extend(struct.pack('>I', psd['psd_id']))
+        block.append(psd_status)
+
+    em_brakes = group.get('em_brakes', [])
+    block.extend(struct.pack('>H', len(em_brakes)))
+    for eb in em_brakes:
+        block.extend(struct.pack('>I', eb['eb_id']))
+        block.append(em_brake_status)
+
+    # 折返模式总数(2B)、自动通过进路总数(2B)、预留字节个数(2B)
+    block.extend(b'\x00\x00')
+    block.extend(b'\x00\x00')
+    block.extend(b'\x00\x00')
+    return bytes(block)
+
+
+def _build_station_status_body(groups, signal_status, section_status, switch_status,
+                               regulation_status, psd_status, em_brake_status):
+    body = bytearray()
+    count = len(groups)
+    if count > 0xFF:
+        raise ValueError("联锁数量超过 255，无法编码为 1 字节")
+    body.append(count & 0xFF)
+    for group in groups:
+        body.extend(_build_station_block_bytes(group, signal_status, section_status, switch_status,
+                                               regulation_status, psd_status, em_brake_status))
+    return bytes(body)
+
+
+def _station_preview_lines(groups, station_status_len, signal_status, section_status,
+                           switch_status, regulation_status, psd_status, em_brake_status,
+                           unmatched=None):
+    lines = []
+    signal_byte = compute_signal_status_byte(signal_status)
+    section_byte1, section_byte4 = compute_section_status_bytes(section_status)
+    switch_byte = compute_switch_status_byte(switch_status)
+    psd_desc = PSD_STATUS_MAP.get(psd_status, "未知")
+    eb_desc = EB_STATUS_MAP.get(em_brake_status, "未知")
+    reg_desc = REGULATION_MAP.get(regulation_status, "未知")
+
+    lines.append(f"{station_status_len:04X} #站场状态数据长度 {station_status_len} #")
+    lines.append(f"{len(groups):02X} #联锁数量 {len(groups)} #")
+    for group in groups:
+        signals = group.get('signals', [])
+        sections = group.get('sections', [])
+        switches = group.get('switches', [])
+        psds = group.get('psds', [])
+        em_brakes = group.get('em_brakes', [])
+        iid = group['interlock_id']
+        id_hex = ' '.join(f'{b:02X}' for b in struct.pack('>H', iid))
+        lines.append("")
+        lines.append(f"{id_hex} #联锁ID={iid} ({group.get('name', '')})#")
+
+        lines.append(f"{len(signals):04X} #信号机数量#")
+        status_hex = ' '.join(f'{b:02X}' for b in [signal_byte, 0x00, 0x00, 0x00])
+        for sig in signals:
+            sid_hex = ' '.join(f'{b:02X}' for b in struct.pack('>H', sig['signal_id']))
+            lines.append(f"{sid_hex} {status_hex} #信号机ID={sig['signal_id']} {sig.get('name', '')} ({sig.get('station', '')}) "
+                         f"状态: 封锁:{signal_status['封锁状态']}, 亮灭:{signal_status['亮灭状态']}, "
+                         f"灯丝断丝:{signal_status['灯丝断丝状态']}, 限速:{signal_status['限速状态']}, 灯位:{signal_status['灯位状态']}#")
+
+        lines.append(f"{len(sections):04X} #逻辑区段数量#")
+        status_hex = ' '.join(f'{b:02X}' for b in [section_byte1, 0x00, 0x00, section_byte4])
+        for sec in sections:
+            sec_hex = ' '.join(f'{b:02X}' for b in struct.pack('>H', sec['section_id']))
+            lines.append(f"{sec_hex} {status_hex} #逻辑区段ID={sec['section_id']} {sec.get('name', '')} ({sec.get('station', '')}) "
+                         f"状态: 联锁限速:{section_status['联锁限速']}, 封锁:{section_status['封锁状态']}, "
+                         f"ARB:{section_status['ARB状态']}, 占用:{section_status['占用状态']}, "
+                         f"锁闭:{section_status['锁闭状态']}, 有效:{section_status['逻辑区段是否有效']}, 切除:{section_status['区段切除']}#")
+
+        lines.append(f"{len(switches):04X} #道岔数量#")
+        for sw in switches:
+            sw_hex = ' '.join(f'{b:02X}' for b in struct.pack('>I', sw['switch_id']))
+            lines.append(f"{sw_hex} {switch_byte:02X} #道岔ID={sw['switch_id']} {sw.get('name', '')} ({sw.get('station', '')}) "
+                         f"状态: 位置:{switch_status['道岔位置']}, 单锁:{switch_status['单锁状态']}, "
+                         f"封锁:{switch_status['封锁状态']}, 引导总锁:{switch_status['引导总锁']}#")
+
+        lines.append(f"{regulation_status:02X} #调控权状态 ({reg_desc})#")
+
+        lines.append(f"{len(psds):04X} #屏蔽门数量#")
+        for psd in psds:
+            pid_hex = ' '.join(f'{b:02X}' for b in struct.pack('>I', psd['psd_id']))
+            lines.append(f"{pid_hex} {psd_status:02X} #屏蔽门ID={psd['psd_id']} ({psd.get('station', '')}) 状态={psd_desc}#")
+
+        lines.append(f"{len(em_brakes):04X} #紧急停车按钮数量#")
+        for eb in em_brakes:
+            eid_hex = ' '.join(f'{b:02X}' for b in struct.pack('>I', eb['eb_id']))
+            lines.append(f"{eid_hex} {em_brake_status:02X} #紧急停车按钮ID={eb['eb_id']} ({eb.get('station', '')}) 状态={eb_desc}#")
+
+        lines.append("00 00 #折返模式总数#")
+        lines.append("00 00 #自动通过进路总数#")
+        lines.append("00 00 #预留字节个数#")
+
+    if unmatched:
+        labels = (('signals', '信号机'), ('sections', '逻辑区段'), ('switches', '道岔'),
+                  ('psds', '屏蔽门'), ('em_brakes', '紧急停车按钮'))
+        id_keys = {'signals': 'signal_id', 'sections': 'section_id', 'switches': 'switch_id',
+                   'psds': 'psd_id', 'em_brakes': 'eb_id'}
+        for key, label in labels:
+            items = unmatched.get(key) or []
+            if items:
+                names = ", ".join(str(x.get('name') or x.get('station') or x.get(id_keys[key], ''))
+                                  for x in items)
+                lines.append(f"# 警告：{len(items)} 个{label}未匹配到联锁，未纳入报文: {names}#")
+    return lines
+
+
+def build_station_status_packet_full(groups, signal_status, section_status, switch_status,
+                                     regulation_status=1, psd_status=0x55, em_brake_status=0xAA,
+                                     version="11.0", unmatched=None, train_tracking_data=None):
     line_id = 0x00000063
     msg_type = 0x52
     timestamp = int(time.time())
     seq = get_next_sequence()
-    signal_count = len(selected_signals)
-    section_count = len(selected_sections)
-    switch_count = len(selected_switches)
-    sorted_switches = sorted(selected_switches, key=lambda x: x['switch_id'])
-    sorted_psds = sorted(selected_psds, key=lambda x: x['psd_id'])
-    sorted_em_brakes = sorted(selected_em_brakes, key=lambda x: x['eb_id'])
-
-    signal_data = bytearray()
-    for sig in selected_signals:
-        signal_data.extend(struct.pack('>H', sig['signal_id']))
-        status_byte1 = compute_signal_status_byte(signal_status)
-        signal_data.append(status_byte1)
-        signal_data.extend(b'\x00\x00')
-        signal_data.append(0x00)
-
-    section_data = bytearray()
-    for sec in selected_sections:
-        section_data.extend(struct.pack('>H', sec['section_id']))
-        byte1, byte4 = compute_section_status_bytes(section_status)
-        section_data.append(byte1)
-        section_data.extend(b'\x00\x00')
-        section_data.append(byte4)
-
-    switch_data = bytearray()
-    for sw in sorted_switches:
-        switch_data.extend(struct.pack('>I', sw['switch_id']))
-        byte_val = compute_switch_status_byte(switch_status)
-        switch_data.append(byte_val)
-
-    station_status_body = bytearray()
-    station_status_body.append(0x01)
-    station_status_body.extend(b'\x00\x01')
-    station_status_body.extend(struct.pack('>H', signal_count))
-    station_status_body.extend(signal_data)
-    station_status_body.extend(struct.pack('>H', section_count))
-    station_status_body.extend(section_data)
-    station_status_body.extend(struct.pack('>H', switch_count))
-    station_status_body.extend(switch_data)
-    station_status_body.append(regulation_status)
-    psd_count = len(sorted_psds)
-    station_status_body.extend(struct.pack('>H', psd_count))
-    for psd in sorted_psds:
-        station_status_body.extend(struct.pack('>I', psd['psd_id']))
-        station_status_body.append(psd_status)
-    eb_count = len(sorted_em_brakes)
-    station_status_body.extend(struct.pack('>H', eb_count))
-    for eb in sorted_em_brakes:
-        station_status_body.extend(struct.pack('>I', eb['eb_id']))
-        station_status_body.append(em_brake_status)
-    station_status_body.extend(b'\x00\x00')
-    station_status_body.extend(b'\x00\x00')
-    station_status_body.extend(b'\x00\x00')
+    station_status_body = _build_station_status_body(groups, signal_status, section_status, switch_status,
+                                                     regulation_status, psd_status, em_brake_status)
     station_status_len = len(station_status_body)
-
-    train_tracking_data = b'\x00\x01\x00\x01\x00\x0c\x00\x0c\x00\x0d\x02\x00\x05\x01\x00\x02\x01\x02\x00\x00\x03\x01\x00\x3f\x00\x01\x00\x00\x01\x02\x00\x00\x00\xfb\x02\x00\x01\x01\x55\x03\x02\x00\x00\x02\x00\x00\x00\x00\x00\x0e\x00\x00\x00\x00\x00\x00\x00\x0e\x00\x00\x35\x84\x00\x00\x00\x00\x6b\x00\x6b\x00\x30\x00\x00'
+    if train_tracking_data is None:
+        train_tracking_data = STATION_TRAIN_TRACKING_DATA
 
     body = bytearray()
     body.append(msg_type)
@@ -706,54 +977,9 @@ def build_station_status_packet_full(selected_signals, signal_status, selected_s
     seq_hex = f"{seq:08X}"
     lines.append(f"[{' '.join(seq_hex[i:i + 2] for i in range(0, 8, 2))}] #报文序列号#")
     lines.append("")
-    lines.append(f"{station_status_len:04X} #站场状态数据长度 {station_status_len} #")
-    lines.append("01 #联锁数量#")
-    lines.append("00 01 #联锁ID#")
-    lines.append("")
-    lines.append(f"{signal_count:04X} #信号机数量#")
-    for sig in selected_signals:
-        id_hex = ' '.join(f'{b:02X}' for b in struct.pack('>H', sig['signal_id']))
-        status_byte1 = compute_signal_status_byte(signal_status)
-        status_hex = ' '.join(f'{b:02X}' for b in [status_byte1, 0x00, 0x00, 0x00])
-        lines.append(f"{id_hex} {status_hex} #信号机ID={sig['signal_id']} {sig['name']} ({sig['station']}) "
-                     f"状态: 封锁:{signal_status['封锁状态']}, 亮灭:{signal_status['亮灭状态']}, "
-                     f"灯丝断丝:{signal_status['灯丝断丝状态']}, 限速:{signal_status['限速状态']}, 灯位:{signal_status['灯位状态']}#")
-    lines.append(f"{section_count:04X} #逻辑区段数量#")
-    for sec in selected_sections:
-        id_hex = ' '.join(f'{b:02X}' for b in struct.pack('>H', sec['section_id']))
-        byte1, byte4 = compute_section_status_bytes(section_status)
-        status_hex = ' '.join(f'{b:02X}' for b in [byte1, 0x00, 0x00, byte4])
-        lines.append(f"{id_hex} {status_hex} #逻辑区段ID={sec['section_id']} {sec['name']} ({sec['station']}) "
-                     f"状态: 联锁限速:{section_status['联锁限速']}, 封锁:{section_status['封锁状态']}, "
-                     f"ARB:{section_status['ARB状态']}, 占用:{section_status['占用状态']}, "
-                     f"锁闭:{section_status['锁闭状态']}, 有效:{section_status['逻辑区段是否有效']}, 切除:{section_status['区段切除']}#")
-    lines.append(f"{switch_count:04X} #道岔数量#")
-    for sw in sorted_switches:
-        id_hex = ' '.join(f'{b:02X}' for b in struct.pack('>I', sw['switch_id']))
-        byte_val = compute_switch_status_byte(switch_status)
-        status_hex = f"{byte_val:02X}"
-        lines.append(f"{id_hex} {status_hex} #道岔ID={sw['switch_id']} {sw['name']} ({sw['station']}) "
-                     f"状态: 位置:{switch_status['道岔位置']}, 单锁:{switch_status['单锁状态']}, "
-                     f"封锁:{switch_status['封锁状态']}, 引导总锁:{switch_status['引导总锁']}#")
-
-    reg_desc = REGULATION_MAP.get(regulation_status, "未知")
-    lines.append(f"{regulation_status:02X} #调控权状态 ({reg_desc})#")
-
-    lines.append(f"{psd_count:04X} #屏蔽门数量#")
-    psd_desc = PSD_STATUS_MAP.get(psd_status, "未知")
-    for psd in sorted_psds:
-        id_hex = ' '.join(f'{b:02X}' for b in struct.pack('>I', psd['psd_id']))
-        lines.append(f"{id_hex} {psd_status:02X} #屏蔽门ID={psd['psd_id']} ({psd['station']}) 状态={psd_desc}#")
-
-    lines.append(f"{eb_count:04X} #紧急停车按钮数量#")
-    eb_desc = EB_STATUS_MAP.get(em_brake_status, "未知")
-    for eb in sorted_em_brakes:
-        id_hex = ' '.join(f'{b:02X}' for b in struct.pack('>I', eb['eb_id']))
-        lines.append(f"{id_hex} {em_brake_status:02X} #紧急停车按钮ID={eb['eb_id']} ({eb['station']}) 状态={eb_desc}#")
-
-    lines.append("00 00 #折返模式总数#")
-    lines.append("00 00 #自动通过进路总数#")
-    lines.append("00 00 #预留2字节#")
+    lines.extend(_station_preview_lines(groups, station_status_len, signal_status, section_status,
+                                        switch_status, regulation_status, psd_status, em_brake_status,
+                                        unmatched))
     lines.append("00 00 #站场同步数据长度 0个byte#")
     lines.append("00 48 #车次追踪数据长度 72个byte#")
     train_lines = parse_train_tracking(train_tracking_data)
@@ -765,74 +991,19 @@ def build_station_status_packet_full(selected_signals, signal_status, selected_s
     lines.append("55 #帧结束标识#")
     return packet, '\n'.join(lines)
 
-def build_station_base_packet(selected_signals, signal_status, selected_sections, section_status,
-                              selected_switches, switch_status, regulation_status=1,
-                              selected_psds=None, psd_status=0x55,
-                              selected_em_brakes=None, em_brake_status=0xAA,
-                              version="11.0"):
-    if selected_psds is None:
-        selected_psds = []
-    if selected_em_brakes is None:
-        selected_em_brakes = []
+
+def build_station_base_packet(groups, signal_status, section_status, switch_status,
+                              regulation_status=1, psd_status=0x55, em_brake_status=0xAA,
+                              version="11.0", train_tracking_data=None):
     line_id = 0x00000063
     msg_type = 0x52
     timestamp = 0
     seq = get_next_sequence()
-    signal_count = len(selected_signals)
-    section_count = len(selected_sections)
-    switch_count = len(selected_switches)
-    sorted_switches = sorted(selected_switches, key=lambda x: x['switch_id'])
-    sorted_psds = sorted(selected_psds, key=lambda x: x['psd_id'])
-    sorted_em_brakes = sorted(selected_em_brakes, key=lambda x: x['eb_id'])
-
-    signal_data = bytearray()
-    for sig in selected_signals:
-        signal_data.extend(struct.pack('>H', sig['signal_id']))
-        status_byte1 = compute_signal_status_byte(signal_status)
-        signal_data.append(status_byte1)
-        signal_data.extend(b'\x00\x00')
-        signal_data.append(0x00)
-
-    section_data = bytearray()
-    for sec in selected_sections:
-        section_data.extend(struct.pack('>H', sec['section_id']))
-        byte1, byte4 = compute_section_status_bytes(section_status)
-        section_data.append(byte1)
-        section_data.extend(b'\x00\x00')
-        section_data.append(byte4)
-
-    switch_data = bytearray()
-    for sw in sorted_switches:
-        switch_data.extend(struct.pack('>I', sw['switch_id']))
-        byte_val = compute_switch_status_byte(switch_status)
-        switch_data.append(byte_val)
-
-    station_status_body = bytearray()
-    station_status_body.append(0x01)
-    station_status_body.extend(b'\x00\x01')
-    station_status_body.extend(struct.pack('>H', signal_count))
-    station_status_body.extend(signal_data)
-    station_status_body.extend(struct.pack('>H', section_count))
-    station_status_body.extend(section_data)
-    station_status_body.extend(struct.pack('>H', switch_count))
-    station_status_body.extend(switch_data)
-    station_status_body.append(regulation_status)
-    psd_count = len(sorted_psds)
-    station_status_body.extend(struct.pack('>H', psd_count))
-    for psd in sorted_psds:
-        station_status_body.extend(struct.pack('>I', psd['psd_id']))
-        station_status_body.append(psd_status)
-    eb_count = len(sorted_em_brakes)
-    station_status_body.extend(struct.pack('>H', eb_count))
-    for eb in sorted_em_brakes:
-        station_status_body.extend(struct.pack('>I', eb['eb_id']))
-        station_status_body.append(em_brake_status)
-    station_status_body.extend(b'\x00\x00')
-    station_status_body.extend(b'\x00\x00')
-    station_status_body.extend(b'\x00\x00')
+    station_status_body = _build_station_status_body(groups, signal_status, section_status, switch_status,
+                                                     regulation_status, psd_status, em_brake_status)
     station_status_len = len(station_status_body)
-
-    train_tracking_data = b'\x00\x01\x00\x01\x00\x0c\x00\x0c\x00\x0d\x02\x00\x05\x01\x00\x02\x01\x02\x00\x00\x03\x01\x00\x3f\x00\x01\x00\x00\x01\x02\x00\x00\x00\xfb\x02\x00\x01\x01\x55\x03\x02\x00\x00\x02\x00\x00\x00\x00\x00\x0e\x00\x00\x00\x00\x00\x00\x00\x0e\x00\x00\x35\x84\x00\x00\x00\x00\x6b\x00\x6b\x00\x30\x00\x00'
+    if train_tracking_data is None:
+        train_tracking_data = STATION_TRAIN_TRACKING_DATA
 
     body = bytearray()
     body.append(msg_type)
@@ -853,135 +1024,7 @@ def build_station_base_packet(selected_signals, signal_status, selected_sections
     frame_len = len(body) + 4
     header = bytearray([0xAA, 0x20, 0x02]) + struct.pack('>H', frame_len)
     packet = header + body + crc_bytes + b'\x55'
-    return packet, timestamp_pos   # 返回相对于 body 的偏移
-
-def build_station_preview_from_cached(selected_signals, signal_byte,
-                                      selected_sections, section_byte1, section_byte4,
-                                      selected_switches, switch_byte,
-                                      regulation_status,
-                                      selected_psds, psd_status,
-                                      selected_em_brakes, em_brake_status,
-                                      version="11.0"):
-    lines = []
-    lines.append("AA #帧开始标志#")
-    lines.append("20 02 #应用层通信协议版本号#")
-    line_id = 0x00000063
-    msg_type = 0x52
-    timestamp = int(time.time())
-    seq = get_next_sequence()
-    signal_count = len(selected_signals)
-    section_count = len(selected_sections)
-    switch_count = len(selected_switches)
-    sorted_switches = sorted(selected_switches, key=lambda x: x['switch_id'])
-    sorted_psds = sorted(selected_psds, key=lambda x: x['psd_id'])
-    sorted_em_brakes = sorted(selected_em_brakes, key=lambda x: x['eb_id'])
-
-    station_status_body = bytearray()
-    station_status_body.append(0x01)
-    station_status_body.extend(b'\x00\x01')
-    station_status_body.extend(struct.pack('>H', signal_count))
-    for sig in selected_signals:
-        station_status_body.extend(struct.pack('>H', sig['signal_id']))
-        station_status_body.append(signal_byte)
-        station_status_body.extend(b'\x00\x00')
-        station_status_body.append(0x00)
-    station_status_body.extend(struct.pack('>H', section_count))
-    for sec in selected_sections:
-        station_status_body.extend(struct.pack('>H', sec['section_id']))
-        station_status_body.append(section_byte1)
-        station_status_body.extend(b'\x00\x00')
-        station_status_body.append(section_byte4)
-    station_status_body.extend(struct.pack('>H', switch_count))
-    for sw in sorted_switches:
-        station_status_body.extend(struct.pack('>I', sw['switch_id']))
-        station_status_body.append(switch_byte)
-    station_status_body.append(regulation_status)
-    psd_count = len(sorted_psds)
-    station_status_body.extend(struct.pack('>H', psd_count))
-    for psd in sorted_psds:
-        station_status_body.extend(struct.pack('>I', psd['psd_id']))
-        station_status_body.append(psd_status)
-    eb_count = len(sorted_em_brakes)
-    station_status_body.extend(struct.pack('>H', eb_count))
-    for eb in sorted_em_brakes:
-        station_status_body.extend(struct.pack('>I', eb['eb_id']))
-        station_status_body.append(em_brake_status)
-    station_status_body.extend(b'\x00\x00')
-    station_status_body.extend(b'\x00\x00')
-    station_status_body.extend(b'\x00\x00')
-    station_status_len = len(station_status_body)
-
-    train_tracking_data = b'\x00\x01\x00\x01\x00\x0c\x00\x0c\x00\x0d\x02\x00\x05\x01\x00\x02\x01\x02\x00\x00\x03\x01\x00\x3f\x00\x01\x00\x00\x01\x02\x00\x00\x00\xfb\x02\x00\x01\x01\x55\x03\x02\x00\x00\x02\x00\x00\x00\x00\x00\x0e\x00\x00\x00\x00\x00\x00\x00\x0e\x00\x00\x35\x84\x00\x00\x00\x00\x6b\x00\x6b\x00\x30\x00\x00'
-
-    body = bytearray()
-    body.append(msg_type)
-    body.extend(struct.pack('>I', line_id))
-    body.extend(struct.pack('>I', timestamp))
-    body.extend(struct.pack('>I', seq))
-    body.extend(struct.pack('>H', station_status_len))
-    body.extend(station_status_body)
-    body.extend(b'\x00\x00')
-    body.extend(b'\x00\x48')
-    body.extend(train_tracking_data)
-    body.extend(b'\x00\x00')
-    body.extend(b'\x00\x00')
-    body.extend(b'\x00\x00')
-
-    crc_bytes = calculate_crc_with_version(body, version)
-    frame_len = len(body) + 4
-    lines.append(f"({frame_len:04X}) #帧长度(从MSG_ID开始到CRC校验结束)#")
-    lines.append("<")
-    lines.append("52 #Message Type#")
-    lines.append("00 00 00 63 #线路ID#")
-    ts_hex = f"{timestamp:08X}"
-    lines.append(f"[{' '.join(ts_hex[i:i + 2] for i in range(0, 8, 2))}] #时间戳#")
-    seq_hex = f"{seq:08X}"
-    lines.append(f"[{' '.join(seq_hex[i:i + 2] for i in range(0, 8, 2))}] #报文序列号#")
-    lines.append("")
-    lines.append(f"{station_status_len:04X} #站场状态数据长度 {station_status_len} #")
-    lines.append("01 #联锁数量#")
-    lines.append("00 01 #联锁ID#")
-    lines.append("")
-    lines.append(f"{signal_count:04X} #信号机数量#")
-    for sig in selected_signals:
-        id_hex = ' '.join(f'{b:02X}' for b in struct.pack('>H', sig['signal_id']))
-        status_hex = ' '.join(f'{b:02X}' for b in [signal_byte, 0x00, 0x00, 0x00])
-        lines.append(f"{id_hex} {status_hex} #信号机 {sig['signal_id']} #")
-    lines.append(f"{section_count:04X} #逻辑区段数量#")
-    for sec in selected_sections:
-        id_hex = ' '.join(f'{b:02X}' for b in struct.pack('>H', sec['section_id']))
-        status_hex = ' '.join(f'{b:02X}' for b in [section_byte1, 0x00, 0x00, section_byte4])
-        lines.append(f"{id_hex} {status_hex} #区段 {sec['section_id']} #")
-    lines.append(f"{switch_count:04X} #道岔数量#")
-    for sw in sorted_switches:
-        id_hex = ' '.join(f'{b:02X}' for b in struct.pack('>I', sw['switch_id']))
-        status_hex = f"{switch_byte:02X}"
-        lines.append(f"{id_hex} {status_hex} #道岔 {sw['switch_id']} #")
-    reg_desc = REGULATION_MAP.get(regulation_status, "未知")
-    lines.append(f"{regulation_status:02X} #调控权状态 ({reg_desc})#")
-    lines.append(f"{psd_count:04X} #屏蔽门数量#")
-    psd_desc = PSD_STATUS_MAP.get(psd_status, "未知")
-    for psd in sorted_psds:
-        id_hex = ' '.join(f'{b:02X}' for b in struct.pack('>I', psd['psd_id']))
-        lines.append(f"{id_hex} {psd_status:02X} #屏蔽门 {psd['psd_id']} #")
-    lines.append(f"{eb_count:04X} #紧急停车按钮数量#")
-    eb_desc = EB_STATUS_MAP.get(em_brake_status, "未知")
-    for eb in sorted_em_brakes:
-        id_hex = ' '.join(f'{b:02X}' for b in struct.pack('>I', eb['eb_id']))
-        lines.append(f"{id_hex} {em_brake_status:02X} #紧急停车按钮 {eb['eb_id']} #")
-    lines.append("00 00 #折返模式总数#")
-    lines.append("00 00 #自动通过进路总数#")
-    lines.append("00 00 #预留2字节#")
-    lines.append("00 00 #站场同步数据长度 0个byte#")
-    lines.append("00 48 #车次追踪数据长度 72个byte#")
-    train_lines = parse_train_tracking(train_tracking_data)
-    lines.extend(train_lines)
-    lines.append("00 00 #临时限速状态数据长度#")
-    lines.append("00 00 #牵引供电信息长度#")
-    lines.append("00 00 #主所供电信息长度#")
-    lines.append(">")
-    lines.append("55 #帧结束标识#")
-    return None, '\n'.join(lines)
+    return packet, timestamp_pos
 
 # ------------------------------------------------------------
 # 早晚点模式

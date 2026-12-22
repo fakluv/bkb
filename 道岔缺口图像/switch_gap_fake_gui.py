@@ -269,11 +269,15 @@ class AssetCache(object):
         self.lock = threading.Lock()
 
     def get_jpeg(self, machine_id, position, stamp, picture_type=2):
+        """按 (转辙机, 位置, 类型) 缓存最近一次图像；stamp 变化时重绘，保证图内文字与回执时间一致。"""
         key = (machine_id, position, picture_type)
         with self.lock:
-            if key not in self.jpeg:
-                self.jpeg[key] = build_jpeg(machine_id, position, stamp, picture_type)
-            return self.jpeg[key]
+            cached = self.jpeg.get(key)
+            if cached is not None and cached[0] == stamp:
+                return cached[1]
+            data = build_jpeg(machine_id, position, stamp, picture_type)
+            self.jpeg[key] = (stamp, data)
+            return data
 
     def get_mp4(self, machine_id, position, video_type=1):
         key = (machine_id, position, video_type)
@@ -302,11 +306,10 @@ def build_heartbeat_frame(timestamp):
         + struct.pack('<I', 7) + content + TAIL
 
 
-def picture_list_stamps(stamp_end, count):
-    """列表时间戳：按分钟对齐，避免采集端高频重复请求时刷出海量时间戳。"""
-    base = stamp_end if stamp_end > 0 else int(time.time())
-    anchor = base - (base % 60)
-    return [anchor - 60 * (index + 1) for index in range(count)]
+def picture_list_stamps(count):
+    """列表时间戳：以当前实际时间为准，精确到秒，逐条向前递减 1 秒（now, now-1, ...）。"""
+    now = int(time.time())
+    return [now - index for index in range(count)]
 
 
 def build_pic_list_reply(machine_id, picture_type, position, stamps, data_version):
@@ -473,16 +476,17 @@ class FakeDevice(object):
 
     def _pic_list(self, frame, data_version):
         machine_id = struct.unpack('<H', frame[13:15])[0]
-        stamp_end = struct.unpack('<I', frame[19:23])[0]
         picture_type = frame[23]
         position = self._position_of(frame[24])
-        stamps = picture_list_stamps(stamp_end, self.per_list)
+        stamps = picture_list_stamps(self.per_list)
         self.log('<- 0x32 图像列表 转辙机=%s 图像类型=%s 位置=%s 条数=%d'
                  % (machine_id, picture_type, position, len(stamps)))
         return build_pic_list_reply(machine_id, picture_type, position, stamps, data_version)
 
     def _pic_info(self, frame, data_version):
         machine_id = struct.unpack('<H', frame[13:15])[0]
+        # 回显请求里带的 stamp：采集端用列表 stamp 请求详情并按 stamp 关联落库/查图，不能改成当前时间；
+        # 图内 stamp 文字与元数据用同一个 stamp，保证图文一致
         stamp = struct.unpack('<I', frame[15:19])[0]
         picture_type = frame[19]
         position = self._position_of(frame[20])
@@ -495,13 +499,12 @@ class FakeDevice(object):
     def _video_list(self, frame, data_version):
         video_type = frame[13]
         machine_id = struct.unpack('<H', frame[14:16])[0]
-        stamp_end = struct.unpack('<I', frame[20:24])[0]
         position = self._position_of(frame[24])
         if not self.video_enabled:
             self.log('<- 0x2E 视频列表 转辙机=%s（未找到 ffmpeg，视频回执已禁用，不回执）' % machine_id)
             return b''
         mp4 = self.assets.get_mp4(machine_id, position, video_type)
-        stamps = picture_list_stamps(stamp_end, self.per_list)
+        stamps = picture_list_stamps(self.per_list)
         records = [(stamp, len(mp4), index) for index, stamp in enumerate(stamps)]
         self.log('<- 0x2E 视频列表 转辙机=%s 视频类型=%s 位置=%s 文件=%d 字节 条数=%d'
                  % (machine_id, video_type, position, len(mp4), len(records)))
@@ -511,6 +514,7 @@ class FakeDevice(object):
     def _video_info(self, frame, data_version):
         video_type = frame[13]
         machine_id = struct.unpack('<H', frame[14:16])[0]
+        # 回显请求里带的 stamp：采集端按该 stamp 累积多包并关联列表记录落库，不能改成当前时间
         stamp = struct.unpack('<I', frame[16:20])[0]
         position = self._position_of(frame[20])
         if not self.video_enabled:
